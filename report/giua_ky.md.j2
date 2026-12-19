@@ -1,0 +1,262 @@
+{#- Báo cáo giữa kỳ. Mọi con số lấy từ ngữ cảnh do scripts/build_midterm.py tính bằng chính mã trong dss/.
+    Chỉ trình bày phần đã làm; kết quả của phần còn lại (SAW, độ nhạy, kịch bản 2) chỉ được nhắc như kế hoạch.
+    Quy ước công thức giống report/bao_cao.md.j2: ^{\text{*}} thay cho ^*, \left( ... \right)^2 thay cho ( ... )^2,
+    và không viết hai dấu ngoặc nhọn mở liền nhau. -#}
+{% macro pagebreak() %}
+```{=openxml}
+<w:p><w:r><w:br w:type="page"/></w:r></w:p>
+```
+{% endmacro %}
+{% macro vspace(twips) %}
+```{=openxml}
+<w:p><w:pPr><w:pStyle w:val="Cover"/><w:spacing w:before="{{ twips }}" w:after="0"/></w:pPr></w:p>
+```
+{% endmacro %}
+{% macro big(text, half_points) %}`<w:r><w:rPr><w:sz w:val="{{ half_points }}"/><w:szCs w:val="{{ half_points }}"/></w:rPr><w:t xml:space="preserve">{{ text }}</w:t></w:r>`{=openxml}{% endmacro %}
+{% set lec = ahp_lecture %}
+::: {custom-style="Cover"}
+ĐẠI HỌC BÁCH KHOA HÀ NỘI
+
+TRƯỜNG CÔNG NGHỆ THÔNG TIN VÀ TRUYỀN THÔNG
+:::
+
+```{=openxml}
+<w:p><w:pPr><w:pStyle w:val="Cover"/><w:pBdr><w:bottom w:val="single" w:sz="8" w:space="1" w:color="000000"/></w:pBdr><w:spacing w:before="0" w:after="0"/><w:ind w:left="3118" w:right="3118"/></w:pPr></w:p>
+```
+
+{{ vspace(1900) }}
+
+::: {custom-style="Cover"}
+{{ big("BÁO CÁO GIỮA KỲ", 40) }}
+
+{{ big("MÔN: HỆ TRỢ GIÚP QUYẾT ĐỊNH", 30) }}
+:::
+
+{{ vspace(900) }}
+
+::: {custom-style="Cover"}
+{{ big("ĐỀ TÀI: XÂY DỰNG HỆ TRỢ GIÚP QUYẾT ĐỊNH CHUYỂN NHƯỢNG CẦU THỦ BÓNG ĐÁ", 32) }}
+:::
+
+{{ vspace(1500) }}
+
+::: {custom-style="Cover"}
+Giảng viên hướng dẫn: ……
+
+Nhóm sinh viên thực hiện:
+:::
+
+| Họ tên                                           | MSSV                  | Lớp                   |
+|:-------------------------------------------------|:---------------------:|:---------------------:|
+| ……                                               | ……                    | ……                    |
+| ……                                               | ……                    | ……                    |
+
+{{ vspace(2600) }}
+
+::: {custom-style="Cover"}
+Hà Nội, ……
+:::
+
+{{ pagebreak() }}
+
+::: {custom-style="TOC Heading"}
+MỤC LỤC
+:::
+
+```{=openxml}
+<w:sdt><w:sdtPr><w:docPartObj><w:docPartGallery w:val="Table of Contents"/><w:docPartUnique/></w:docPartObj></w:sdtPr><w:sdtContent><w:p><w:r><w:fldChar w:fldCharType="begin" w:dirty="true"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \o "1-2" \h \z \u </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>Nhấn chuột phải → Update Field để cập nhật mục lục</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p></w:sdtContent></w:sdt>
+```
+
+{{ pagebreak() }}
+
+# 1. Giới thiệu bài toán
+
+## 1.1 Bối cảnh
+
+Mỗi kỳ chuyển nhượng, ban huấn luyện và bộ phận tuyển trạch phải chọn ra vài cầu thủ trong hàng nghìn người, với ngân sách giới hạn và nhiều tiêu chí cùng lúc: phong độ, tuổi, giá, hợp đồng, kinh nghiệm. Một phần bài toán có cấu trúc rõ (ngân sách, vị trí cần mua), phần còn lại phụ thuộc vào đánh giá chủ quan (coi trọng ghi bàn hay giá rẻ hơn). Đây là bài toán nửa cấu trúc, đúng đối tượng của hệ trợ giúp quyết định (HTGQĐ): hệ thống hỗ trợ, không thay thế người ra quyết định (bài giảng, tr. 16).
+
+## 1.2 Mục tiêu đề tài
+
+Xây dựng một HTGQĐ chạy được, có đủ bốn hệ con quản trị dữ liệu, tri thức, mô hình và hội thoại (bài giảng, tr. 158). Người dùng nhập nhu cầu (vị trí, ngân sách, độ tuổi, số phút thi đấu tối thiểu, giải đấu) và mức độ coi trọng giữa các tiêu chí; hệ thống trả về danh sách ngắn các ứng viên đã xếp hạng, kèm giải thích vì sao mỗi người đứng ở vị trí đó.
+
+## 1.3 Dữ liệu
+
+Dữ liệu lấy từ bộ *Football Data from Transfermarkt* \[2\], giới hạn ở {{ n_leagues }} giải hàng đầu châu Âu: {{ data.n_players }} cầu thủ sau khi làm sạch, gồm thông tin cá nhân, giá trị thị trường, hợp đồng, số phút, bàn thắng và kiến tạo mùa gần nhất. Hệ con dữ liệu xử lý các ô thiếu thay vì bỏ cầu thủ: thiếu thời hạn hợp đồng ({{ data.missing.contract }} cầu thủ) lấy trung vị, thiếu biến động giá trị ({{ data.missing.value_change }}) coi là 0%, thiếu số trận đội tuyển ({{ data.missing.caps }}) coi là 0. Riêng {{ data.missing.market_value }} cầu thủ thiếu giá trị thị trường bị loại ở luật lọc đầu tiên, vì không thể so với ngân sách.
+
+## 1.4 Phạm vi báo cáo giữa kỳ
+
+Đến thời điểm này nhóm đã hoàn thành khoảng **{{ overall }}%** khối lượng công việc (chi tiết ở chương 5). Báo cáo trình bày phần đã làm: phân tích bài toán, mô hình ra quyết định, thiết kế hệ thống, phần cài đặt và kết quả chạy thử trên một kịch bản. Các phần đang làm (so sánh với phương pháp SAW, phân tích độ nhạy, kịch bản thứ hai) được nêu ở phần kế hoạch.
+
+# 2. Phân tích và mô hình ra quyết định
+
+## 2.1 Quy trình ra quyết định
+
+Hệ thống đi theo ba giai đoạn tìm hiểu, phân tích và lựa chọn của Newell và Simon (bài giảng, tr. 25). *Tìm hiểu*: người dùng mô tả nhu cầu mua ở thanh bên (vị trí, ngân sách, độ tuổi, số phút thi đấu). *Phân tích*: hệ thống lọc ra tập ứng viên khả thi bằng luật, người dùng so sánh cặp các tiêu chí để có trọng số AHP và kiểm tra tính nhất quán. *Lựa chọn*: hệ thống xếp hạng bằng TOPSIS và giải thích kết quả, người dùng quyết định cuối cùng. Hình 2.1 là luồng của bản hoàn chỉnh; các bước đối chiếu SAW, so sánh cầu thủ, độ nhạy và tab Dữ liệu trong hình thuộc phần đang làm.
+
+![Hình 2.1. Ba giai đoạn ra quyết định của Simon trong luồng làm việc của hệ thống]({{ fig.process }}){width=13cm}
+
+## 2.2 Hệ tiêu chí
+
+Mỗi ứng viên là một phương án, mỗi tiêu chí là một thuộc tính của bảng quyết định (bài giảng, tr. 78). Nhóm chọn {{ n_criteria }} tiêu chí (Bảng 2.1), chia theo ba loại của bài giảng: thuộc tính lợi ích (cao thì tốt), thuộc tính giá (thấp thì tốt) và thuộc tính không đơn điệu, ở đây là tuổi, tốt nhất khi gần tuổi lý tưởng $x^0$ do người dùng đặt (bài giảng, tr. 80).
+
+: Bảng 2.1. Hệ tiêu chí đánh giá ứng viên
+
+{{ criteria_table }}
+
+## 2.3 Lọc ứng viên và kiểm tra Trội
+
+Bước lọc dùng phương pháp **Hội** (mọi thuộc tính phải đạt ngưỡng) kết hợp **Loại bỏ dần** (áp từng điều kiện lần lượt, ghi lại số ứng viên còn lại sau mỗi bước) (bài giảng, tr. 86–87). Cơ sở tri thức gồm {{ n_rules }} luật lọc (Bảng 2.2). Phương án $A_1$ trội hơn $A_2$ nếu $A_1$ tốt hơn hoặc tương đương $A_2$ ở mọi thuộc tính và tốt hơn hẳn ở ít nhất một thuộc tính (bài giảng, tr. 86). Hệ thống đánh dấu ứng viên không bị trội trên ma trận đã chuẩn hoá, chỉ để tham khảo.
+
+: Bảng 2.2. Luật lọc trong cơ sở tri thức
+
+{{ rules_table }}
+
+## 2.4 Xác định trọng số bằng AHP
+
+Với mỗi cặp tiêu chí $(C_i, C_j)$, người dùng cho $a_{ij}$ theo thang Saaty 1–9 và $a_{ji} = 1/a_{ij}$ (bài giảng, tr. 104). Trọng số là vectơ riêng ứng với giá trị riêng lớn nhất:
+
+$$\mathbf{A} \mathbf{w} = \lambda_{\max} \mathbf{w}, \quad \sum_{j=1}^{n} w_j = 1; \qquad CI = \frac{\lambda_{\max} - n}{n - 1}, \qquad CR = \frac{CI}{RI(n)}.$$
+
+Ma trận được chấp nhận khi $CR < {{ num(cr_threshold, 2) }}$, nếu không giao diện sẽ cảnh báo; mỗi vị trí có sẵn một ma trận mặc định.
+
+## 2.5 Xếp hạng bằng TOPSIS
+
+TOPSIS đánh giá phương án theo khoảng cách tới phương án lý tưởng tốt nhất và tồi nhất (bài giảng, tr. 91), sau khi đưa giá trị về $[0, 1]$ (bài giảng, tr. 92): min–max cho thuộc tính lợi ích và giá, hàm Gauss quanh tuổi lý tưởng cho tuổi.
+
+1. Nhân trọng số $v_{ij} = r_{ij} \, w_j$; lấy $v_j^{\text{*}} = \max_i v_{ij}$ và $v_j^- = \min_i v_{ij}$ (mọi cột đã có chiều "càng lớn càng tốt").
+2. Tính khoảng cách Euclid $S_i^{\text{*}}$, $S_i^-$ từ $v_i$ tới hai phương án lý tưởng, rồi độ tương tự $C_i^{\text{*}} = S_i^- / \left(S_i^{\text{*}} + S_i^-\right) \in [0, 1]$; xếp hạng giảm dần theo $C_i^{\text{*}}$.
+
+# 3. Thiết kế và phần đã cài đặt
+
+## 3.1 Kiến trúc bốn hệ con
+
+Hệ con hội thoại đứng giữa người dùng và ba hệ con còn lại (bài giảng, tr. 158–159). Mỗi hệ con là một mô-đun Python riêng (Hình 3.1): `dss/data.py` nạp và làm sạch dữ liệu; `dss/knowledge.py` chứa hệ tiêu chí, luật lọc, luật nhận xét và ma trận AHP mặc định; `dss/models.py` và `dss/pipeline.py` cài đặt chuẩn hoá, Trội, AHP, TOPSIS; `app.py` là giao diện Streamlit. Tách như vậy giúp kiểm thử từng hệ con độc lập với giao diện.
+
+![Hình 3.1. Kiến trúc bốn hệ con của hệ thống]({{ fig.architecture }}){width=10cm}
+
+## 3.2 Công nghệ và kiểm thử
+
+Python 3.12, pandas và NumPy cho dữ liệu và tính toán, Streamlit cho giao diện web chạy cục bộ, Plotly cho biểu đồ, pytest cho kiểm thử. Toàn bộ chạy được trên một laptop Linux, không cần máy chủ hay cơ sở dữ liệu ngoài. Mỗi hệ con đã có kiểm thử đơn vị bằng pytest: nạp và làm sạch dữ liệu, từng luật lọc, AHP (so với ví dụ của bài giảng), chuẩn hoá, TOPSIS và kiểm tra Trội. Giao diện được kiểm thử tự động bằng Streamlit AppTest cho ba tab đã hoàn chỉnh.
+
+## 3.3 Giao diện hiện tại
+
+Khung giao diện {{ n_tabs }} tab đã dựng xong, ba tab đầu hoàn chỉnh: **Lọc ứng viên**, **Trọng số AHP**, **Xếp hạng**. Thanh bên bên trái nhận nhu cầu chuyển nhượng; mọi thay đổi được tính lại ngay. Ba tab còn lại (So sánh, Độ nhạy, Dữ liệu) đang được hoàn thiện. Các ảnh dưới đây chụp với yêu cầu mặc định của ứng dụng: {{ default_position | lower }}, ngân sách {{ short(defaults.max_budget_m) }} triệu €, tuổi {{ short(defaults.age_min) }}–{{ short(defaults.age_max) }}.
+
+![Hình 3.2. Tab Lọc ứng viên: thanh bên nhập nhu cầu, phễu lọc theo từng luật và danh sách ứng viên kèm cột Trội]({{ screens.loc }}){width=13cm}
+
+![Hình 3.3. Tab Trọng số AHP: thanh trượt so sánh cặp theo thang Saaty và các chỉ số $\lambda_{\max}$, CI, CR]({{ screens.ahp }}){width=11.5cm}
+
+![Hình 3.4. Tab Xếp hạng: năm dòng đầu của bảng TOPSIS và phần giải thích "Vì sao #1"]({{ screens.xephang }}){width=12cm}
+
+# 4. Kết quả sơ bộ
+
+## 4.1 Kiểm chứng AHP với ví dụ của bài giảng
+
+Để chắc chắn phần cài đặt AHP đúng, nhóm chạy lại ví dụ chọn nghề nghiệp của bài giảng (tr. 105–107). Với ma trận so sánh các tiêu chuẩn, hệ thống cho $\lambda_{\max} = {{ num(lec.lambda_max) }}$, $CR = {{ num(lec.cr) }}$. Điểm tổng hợp ở Bảng 4.1 lệch tối đa {{ num(lec.max_diff) }} so với slide, do slide làm tròn trung gian; thứ hạng {{ lec.ranking }} trùng với bài giảng.
+
+: Bảng 4.1. Kiểm chứng AHP với ví dụ chọn nghề nghiệp của bài giảng
+
+{{ lec.local_table }}
+
+## 4.2 Kịch bản 1 — {{ s1.description }}
+
+Yêu cầu: vị trí {{ s1.position | lower }}, ngân sách tối đa {{ s1.budget }} triệu €, tuổi {{ short(s1.age_min) }}–{{ short(s1.age_max) }} (lý tưởng {{ short(s1.ideal_age) }}), tối thiểu {{ s1.min_minutes }} phút thi đấu, mọi giải. Phễu lọc (Bảng 4.2) giữ lại {{ s1.n_candidates }} ứng viên; hai luật loại nhiều nhất là «{{ s1.top_removers[0] }}» và «{{ s1.top_removers[1] }}».
+
+: Bảng 4.2. Phễu lọc của kịch bản 1
+
+{{ s1.funnel }}
+
+Trọng số lấy từ ma trận AHP mặc định cho tiền đạo (Bảng 4.3), với $\lambda_{\max} = {{ num(attack.lambda_max, 3) }}$, $CI = {{ num(attack.ci, 3) }}$, $CR = {{ num(attack.cr, 3) }} < {{ num(cr_threshold, 2) }}$: ma trận nhất quán.
+
+: Bảng 4.3. Trọng số AHP mặc định cho tiền đạo (tên tiêu chí ở Bảng 2.1)
+
+| Tiêu chí |{% for code in s1.weights %} {{ code }} |{% endfor %}
+
+|:---------|{% for code in s1.weights %}-------:|{% endfor %}
+
+| Trọng số |{% for w in s1.weights.values() %} {{ num(w) }} |{% endfor %}
+
+
+Bảng 4.4 là top-10 theo TOPSIS. Đứng đầu là {{ s1.top1.name }} ({{ s1.top1.club }}) với $C^{\text{*}} = {{ num(s1.top1.c) }}$; hệ thống giải thích điểm mạnh là {{ s1.why1.strengths | join(", ") | lower }}, điểm yếu là {{ s1.why1.weaknesses | join(", ") | lower }}. Có {{ s1.n_nondominated }}/{{ s1.n_candidates }} ứng viên không bị trội.
+
+: Bảng 4.4. Top-10 ứng viên của kịch bản 1 theo TOPSIS
+
+{{ s1.top10 }}
+
+## 4.3 Nhận xét
+
+Kết quả hợp lý về mặt chuyên môn: nhóm đầu là các tiền đạo ra sân đều, ghi bàn tốt và có giá trong ngân sách. Tuy nhiên các ứng viên từ hạng 2 đến hạng 10 chỉ cách nhau {{ num(s1.spread_2_10, 3) }} điểm $C^{\text{*}}$, nên thứ hạng trong nhóm này có thể đổi khi trọng số thay đổi nhẹ. Vì vậy hai việc tiếp theo là phân tích độ nhạy và đối chiếu với một phương pháp thứ hai (SAW) trước khi đưa ra đề xuất cuối cùng.
+
+# 5. Tiến độ và kế hoạch
+
+## 5.1 Tiến độ hiện tại
+
+Bảng 5.1 liệt kê các hạng mục với tỷ trọng ước tính theo khối lượng công việc. Tính theo trung bình có trọng số, dự án đã hoàn thành khoảng **{{ overall }}%**.
+
+: Bảng 5.1. Tiến độ theo hạng mục
+
+| STT | Hạng mục | Tỷ trọng | Hoàn thành | Ghi chú |
+|:---:|:---------|:--------:|:----------:|:--------|
+{% for p in progress %}
+| {{ loop.index }} | {{ p.item }} | {{ p.weight }}% | {{ p.pct }}% | {{ p.note }} |
+{% endfor %}
+| | **Tổng (có trọng số)** | **100%** | **{{ overall }}%** | |
+
+## 5.2 Phần còn lại
+
+- **Tab So sánh:** tính điểm SAW, so sánh thứ hạng TOPSIS và SAW bằng hệ số tương quan Spearman, biểu đồ radar cho các ứng viên được chọn.
+- **Tab Độ nhạy:** thay đổi trọng số của từng tiêu chí, xem thứ hạng top-5 thay đổi ra sao và tìm khoảng trọng số giữ nguyên người đứng đầu.
+- **Tab Dữ liệu:** danh mục dữ liệu và thống kê giá trị thiếu.
+- **Kịch bản 2** (trung vệ trẻ, ngân sách lớn hơn) để đánh giá hệ thống ở vị trí khác; bổ sung kiểm thử cho các phần mới.
+- **Báo cáo cuối kỳ, slide và kịch bản demo.**
+
+## 5.3 Kế hoạch các tuần tiếp theo
+
+: Bảng 5.2. Kế hoạch hoàn thiện
+
+| Thời gian | Công việc | Phụ trách |
+|:----------|:----------|:----------|
+{% for p in plan %}
+| {{ p.week }} | {{ p.task }} | {{ p.owner }} |
+{% endfor %}
+
+## 5.4 Khó khăn và hướng xử lý
+
+- **Dữ liệu thiếu:** một số cầu thủ thiếu hợp đồng hoặc số trận đội tuyển; nhóm điền giá trị trung tính thay vì loại bỏ, và sẽ thống kê các ô đã điền trong tab Dữ liệu.
+- **Trọng số chủ quan:** người dùng khó cho so sánh cặp nhất quán; hệ thống có ma trận mặc định theo vị trí, cảnh báo khi $CR \ge {{ num(cr_threshold, 2) }}$, và sẽ có phân tích độ nhạy để người dùng thấy kết quả có vững hay không.
+- **Giải thích kết quả:** điểm TOPSIS khó hiểu với người không chuyên; hệ thống đã sinh nhận xét điểm mạnh, điểm yếu cho từng ứng viên và sẽ bổ sung biểu đồ radar.
+
+# 6. Phân công công việc
+
+Nhóm gồm hai thành viên; công việc chia theo bốn hệ con của bản thiết kế.
+
+| Thành viên                 | Họ tên                                             | MSSV                     |
+|:---------------------------|:---------------------------------------------------|:------------------------:|
+| Thành viên 1               | ……                                                 | ……                       |
+| Thành viên 2               | ……                                                 | ……                       |
+
+Bảng 6.1 cho biết ai phụ trách phần nào và trạng thái hiện tại của từng phần.
+
+: Bảng 6.1. Phân công và trạng thái công việc
+
+| STT | Công việc | Thành viên 1 | Thành viên 2 | Trạng thái |
+|:---:|:----------|:------------:|:------------:|:-----------|
+| 1 | Hệ con dữ liệu (`dss/data.py`) | ✓ | | Đã xong |
+| 2 | Hệ con tri thức: tiêu chí, luật lọc, luật nhận xét (`dss/knowledge.py`) | ✓ | | Đã xong |
+| 3 | Hệ con mô hình: chuẩn hoá, Trội, AHP, TOPSIS (`dss/models.py`) | | ✓ | Đã xong |
+| 4 | Giao diện: khung {{ n_tabs }} tab, tab Lọc ứng viên, Trọng số AHP, Xếp hạng (`app.py`) | | ✓ | Đã xong |
+| 5 | Kiểm thử đơn vị | ✓ | ✓ | Đã xong |
+| 6 | Tab So sánh, Độ nhạy, Dữ liệu | | ✓ | Đang làm |
+| 7 | Kịch bản 2 và đánh giá kết quả | ✓ | | Đang làm |
+| 8 | Báo cáo và slide giữa kỳ | ✓ | ✓ | Đã xong |
+| 9 | Báo cáo cuối kỳ, slide, kịch bản demo | ✓ | ✓ | Đang làm |
+
+## Tài liệu tham khảo
+
+\[1\] Trần Đình Khang, *Bài giảng Hệ trợ giúp quyết định*, Trường Công nghệ Thông tin và Truyền thông, Đại học Bách khoa Hà Nội. Các trích dẫn "(bài giảng, tr. X)" chỉ trang X của bài giảng này.
+
+\[2\] davidcariboo, *Football Data from Transfermarkt* (bộ dữ liệu `player-scores`), Kaggle, giấy phép CC0, https://www.kaggle.com/datasets/davidcariboo/player-scores.
+
+\[3\] T. L. Saaty (1980), *The Analytic Hierarchy Process*, McGraw-Hill, New York.
+
+\[4\] C.-L. Hwang, K. Yoon (1981), *Multiple Attribute Decision Making: Methods and Applications*, Springer-Verlag, Berlin.
