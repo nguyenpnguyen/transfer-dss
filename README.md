@@ -67,9 +67,10 @@ Kiểm thử nằm trong `tests/`; `scripts/` chứa các script dựng dữ li�
 ```bash
 uv run python scripts/build_report.py   # -> deliverables/BaoCao_TransferDSS.docx
 uv run python scripts/build_slides.py   # -> deliverables/Slide_TransferDSS.pptx, deliverables/KichBanDemo.md
+uv run python scripts/build_midterm.py  # -> deliverables/giua_ky/: báo cáo Word và slide giữa kỳ
 ```
 
-Hai script này chỉ cần các thư viện nhóm dev mà `uv sync` đã cài; `pypandoc_binary` có sẵn pandoc nên không phải cài riêng. Cả hai đều chạy lại toàn bộ kiểm thử và dừng nếu có ca lỗi.
+Các script này chỉ cần các thư viện nhóm dev mà `uv sync` đã cài; `pypandoc_binary` có sẵn pandoc nên không phải cài riêng. Hai script của bản cuối kỳ chạy lại toàn bộ kiểm thử và dừng nếu có ca lỗi; bản giữa kỳ chỉ trình bày phần đã làm (~80%) và không chạy lại kiểm thử.
 
 ## Công cụ phụ (cần Docker)
 

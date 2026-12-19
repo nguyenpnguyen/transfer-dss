@@ -34,8 +34,8 @@ from dss.models import (CR_THRESHOLD, RANDOM_INDEX, ahp, gaussian_target, minmax
                         reweight, topsis)
 from dss.pipeline import (AGREEMENT_TOP, MIN_CANDIDATES, SENSITIVITY_GRID, SENSITIVITY_RANK_CAP,  # noqa: E402
                           SENSITIVITY_TOP, TOP_N, rank_candidates, sensitivity, topsis_saw_agreement)
-from report_data import (DEC, LECTURE_ALTERNATIVES, LECTURE_CRITERIA, SCENARIOS, build_context,  # noqa: E402
-                         collect_test_summary, make_figures)
+from report_data import (DEC, FINAL_REPORT_TEST_IGNORES, LECTURE_ALTERNATIVES, LECTURE_CRITERIA,  # noqa: E402
+                         SCENARIOS, build_context, collect_test_summary, make_figures)
 
 # Tương đối với ROOT vì tham số pandoc của đề bài (--resource-path=report/build:report) viết tương đối.
 TEMPLATE = Path("report/bao_cao.md.j2")
@@ -404,7 +404,8 @@ def _recompute_ms(players: pd.DataFrame, repeats: int = 5) -> float:
 
 
 def _test_groups(tests: dict) -> dict:
-    listed = subprocess.run([sys.executable, "-m", "pytest", "--collect-only", "-q"], cwd=ROOT,
+    listed = subprocess.run([sys.executable, "-m", "pytest", "--collect-only", "-q",
+                             *[f"--ignore={p}" for p in FINAL_REPORT_TEST_IGNORES]], cwd=ROOT,
                             capture_output=True, text=True, check=True).stdout
     counts = Counter(Path(line.split("::")[0]).stem.removeprefix("test_")
                      for line in listed.splitlines() if "::" in line)
@@ -554,13 +555,13 @@ def build_full_context() -> dict:
 
 # ---------------------------------------------------------------- render
 
-def render_markdown(ctx: dict) -> str:
-    env = jinja2.Environment(loader=jinja2.FileSystemLoader(str(TEMPLATE.parent)),
+def render_markdown(ctx: dict, template: Path = TEMPLATE) -> str:
+    env = jinja2.Environment(loader=jinja2.FileSystemLoader(str(template.parent)),
                              undefined=jinja2.StrictUndefined, keep_trailing_newline=True,
                              trim_blocks=True, lstrip_blocks=True)
     env.filters.update(num=fmt, short=short, vi_positions=vi_positions)
     env.globals.update(num=fmt, short=short, dec=DEC)
-    return env.get_template(TEMPLATE.name).render(**ctx)
+    return env.get_template(template.name).render(**ctx)
 
 
 # ---------------------------------------------------------------- reference.docx
@@ -781,6 +782,12 @@ def fit_tables(path: Path) -> None:
     doc.save(str(path))
 
 
+def docx_from_markdown(md: Path, docx: Path) -> None:
+    build_reference(REFERENCE)
+    pypandoc.convert_file(str(md), "docx", outputfile=str(docx), extra_args=PANDOC_ARGS)
+    fit_tables(docx)
+
+
 # ---------------------------------------------------------------- main
 
 def main() -> None:
@@ -790,9 +797,7 @@ def main() -> None:
 
     ctx = build_full_context()
     MD_OUT.write_text(render_markdown(ctx), encoding="utf-8")
-    build_reference(REFERENCE)
-    pypandoc.convert_file(str(MD_OUT), "docx", outputfile=str(DOCX_OUT), extra_args=PANDOC_ARGS)
-    fit_tables(DOCX_OUT)
+    docx_from_markdown(MD_OUT, DOCX_OUT)
     print(f"{MD_OUT}\n{DOCX_OUT}")
 
 

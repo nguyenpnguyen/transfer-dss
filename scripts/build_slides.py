@@ -35,7 +35,7 @@ from report_data import PALETTE, PROCESS_STEPS, PROCESS_TABS, SCENARIOS, SENS_RA
 
 PPTX_OUT = Path("deliverables/Slide_TransferDSS.pptx")
 DEMO_OUT = Path("deliverables/KichBanDemo.md")
-APP = Path("app.py")
+APP = ROOT / "app.py"
 README = Path("README.md")
 CHECKLIST_HEADING = "## Kiểm tra trước buổi thuyết trình"
 

@@ -215,8 +215,14 @@ def build_context(players: pd.DataFrame) -> dict:
     }
 
 
+# Bảng kiểm thử của báo cáo cuối kỳ chỉ liệt kê các nhóm kiểm thử của hệ thống; test_midterm.py kiểm thử công cụ dựng
+# báo cáo giữa kỳ nên không được tính vào tổng số ca của báo cáo cuối kỳ.
+FINAL_REPORT_TEST_IGNORES = ("tests/test_midterm.py",)
+
+
 def collect_test_summary() -> dict:
-    proc = subprocess.run([sys.executable, "-m", "pytest", "-q", "--ignore=tests/test_report_data.py"],
+    ignores = [f"--ignore={p}" for p in (*FINAL_REPORT_TEST_IGNORES, "tests/test_report_data.py")]
+    proc = subprocess.run([sys.executable, "-m", "pytest", "-q", *ignores],
                           cwd=ROOT, capture_output=True, text=True)
     lines = (proc.stdout + proc.stderr).strip().splitlines()
     tail = "\n".join(lines[-5:])
