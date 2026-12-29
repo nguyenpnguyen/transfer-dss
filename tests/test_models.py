@@ -1,7 +1,8 @@
 import numpy as np
 import pytest
-from dss.models import (ahp, gaussian_target, minmax, non_dominated, normalize, rank_desc, reweight,
-                        saw, sensitivity_ranks, spearman, stable_range, topsis)
+from dss.models import (ahp, budget_value, gaussian_target, global_weights, inconsistent_pair, minmax,
+                        non_dominated, normalize, rank_desc, reweight, saw, spearman,
+                        stable_range, topsis)
 
 LECTURE_CRITERIA = np.array([[1, 7, 1, 7], [1/7, 1, 1/3, 2], [1, 3, 1, 5], [1/7, 1/2, 1/5, 1]])
 LECTURE_ALTERNATIVES = [  # theo thứ tự tiêu chí M, S, G, W — bài giảng tr.107
@@ -65,7 +66,7 @@ def test_minmax():
 
 
 def test_normalize_small_example():
-    assert np.allclose(normalize(X, KINDS, ideal=25), R_EXPECTED, atol=1e-6)
+    assert np.allclose(normalize(X, KINDS, [None, None, 25]), R_EXPECTED, atol=1e-6)
 
 
 def test_topsis_small_example():
@@ -99,14 +100,43 @@ def test_reweight():
     assert np.allclose(reweight(np.array([1.0, 0, 0]), 0, 0.4), [0.4, 0.3, 0.3])
 
 
-def test_sensitivity_ranks_at_current_weight_match_base():
-    grid = np.array([0.0, 0.25, 0.5, 0.6])
-    ranks = sensitivity_ranks(R_EXPECTED, W, 0, grid)
-    assert ranks.shape == (4, 4)
-    assert list(ranks[2]) == list(rank_desc(topsis(R_EXPECTED, W)))
-
-
 def test_stable_range():
     grid = np.array([0.0, 0.1, 0.2, 0.3])
     ranks = np.array([[2, 1], [1, 2], [1, 2], [2, 1]])
     assert stable_range(grid, ranks, who=0, current=0.2) == (0.1, 0.2)
+
+
+def test_budget_value_is_continuous_and_zero_past_half_over():
+    r = np.array([0.0, 0.5, 1.0, 1.25, 1.5, 2.0])
+    assert np.allclose(budget_value(r), [1, 0.75, 0.5, 0.25, 0, 0])
+
+
+def test_normalize_budget_and_match_do_not_depend_on_other_candidates():
+    X = np.array([[0.5, 1], [1.2, 0], [2.0, 1]])
+    R = normalize(X, ["budget", "match"], [None, None])
+    assert np.allclose(R, [[0.75, 1], [0.3, 0], [0, 1]])
+    assert np.allclose(normalize(X[:1], ["budget", "match"], [None, None]), [[0.75, 1]])
+
+
+def test_normalize_each_target_column_has_its_own_centre():
+    X = np.column_stack([[180.0, 185, 190], [24.0, 26, 28]])
+    R = normalize(X, ["target", "target"], [185, 26])
+    assert R[1, 0] == 1 and R[1, 1] == 1 and R[0, 0] < 1
+
+
+def test_global_weights_multiplies_goal_by_local_weight():
+    w = global_weights(np.array([0.75, 0.25]), [np.array([0.5, 0.5]), np.array([0.2, 0.3, 0.5])])
+    assert np.allclose(w, [0.375, 0.375, 0.05, 0.075, 0.125])
+    assert w.sum() == pytest.approx(1)
+
+
+def test_inconsistent_pair_points_at_the_broken_judgement():
+    w0 = np.array([8, 4, 2, 1.0])
+    m = w0[:, None] / w0[None, :]
+    m[0, 3], m[3, 0] = 1 / 2, 2  # nhất quán phải là 8
+    i, j, ratio = inconsistent_pair(m)
+    assert (i, j) == (0, 3) and ratio > 1
+
+
+def test_inconsistent_pair_none_for_small_matrices():
+    assert inconsistent_pair(np.array([[1, 3], [1 / 3, 1]])) is None
