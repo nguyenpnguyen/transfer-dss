@@ -12,8 +12,7 @@ from PIL import Image
 from pptx import Presentation
 from pptx.chart.data import CategoryChartData, XyChartData
 from pptx.dml.color import RGBColor
-from pptx.enum.chart import (XL_AXIS_CROSSES, XL_CHART_TYPE, XL_LABEL_POSITION, XL_LEGEND_POSITION, XL_MARKER_STYLE,
-                            XL_TICK_LABEL_POSITION)
+from pptx.enum.chart import XL_AXIS_CROSSES, XL_CHART_TYPE, XL_LABEL_POSITION, XL_LEGEND_POSITION, XL_MARKER_STYLE
 from pptx.enum.dml import MSO_LINE_DASH_STYLE
 from pptx.enum.lang import MSO_LANGUAGE_ID
 from pptx.enum.shapes import MSO_CONNECTOR, MSO_SHAPE
@@ -27,11 +26,13 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from build_report import BUILD, build_full_context, fmt, short  # noqa: E402
 from dss.data import load_players  # noqa: E402
-from dss.knowledge import (CRITERIA, DEFAULT_PAIRWISE, LEAGUES, POSITIONS, SAATY_SCALE, Request,  # noqa: E402
-                           apply_filters)
-from dss.models import ahp  # noqa: E402
-from dss.pipeline import rank_candidates, sensitivity, topsis_saw_agreement  # noqa: E402
-from report_data import PALETTE, PROCESS_STEPS, PROCESS_TABS, SCENARIOS, SENS_RANK_CAP, _run_scenario  # noqa: E402
+from dss.hierarchy import build_hierarchy  # noqa: E402
+from dss.knowledge import (CONSTRAINTS, CRITERIA, GOAL_NAME, GOALS, LEAGUES, POSITIONS,  # noqa: E402
+                           SUGGESTION_RULES, apply_constraints)
+from dss.models import budget_value  # noqa: E402
+from dss.pipeline import MIN_CANDIDATES, goal_sensitivity, rank_candidates, topsis_saw_agreement  # noqa: E402
+from report_data import (PROCESS_STEPS, PROCESS_TABS, SCENARIOS, SENS_RANK_CAP, SENSITIVITY_GOAL,  # noqa: E402
+                         run_scenario)
 
 PPTX_OUT = Path("deliverables/Slide_TransferDSS.pptx")
 DEMO_OUT = Path("deliverables/KichBanDemo.md")
@@ -40,7 +41,7 @@ README = Path("README.md")
 CHECKLIST_HEADING = "## Kiểm tra trước buổi thuyết trình"
 
 FOOTER = "Hệ trợ giúp quyết định chuyển nhượng cầu thủ"
-DEMO_NOTE = "Chuyển sang demo trực tiếp (~7 phút) — xem KichBanDemo.md"
+DEMO_NOTE = "Chuyển sang demo trực tiếp (~8 phút) — xem KichBanDemo.md"
 
 SLIDE_W, SLIDE_H = 13.333, 7.5
 MARGIN = 0.6
@@ -56,12 +57,19 @@ NAVY_TINT, GREEN_TINT = "EEF2F7", "EAF4EA"
 SKY, STEEL, PALE = "7FA7CF", "3E6C97", "C9D6E3"
 # Một màu cho mỗi vị trí, dùng chung ở mọi biểu đồ để người xem không phải đọc lại chú giải.
 POS_COLOR = {"Attack": NAVY, "Midfield": SKY, "Defender": GREEN}
+# Cùng màu mục tiêu với hình trong báo cáo (report_data.GOAL_COLORS) để hai bản đối chiếu được.
+GOAL_COLOR = {"M1": "C53030", "M2": "2F855A", "M3": "DD6B20", "M4": "6B46C1", "M5": "2B6CB0"}
+LINE_COLORS = ["2B6CB0", "DD6B20", "2F855A", "C53030", "6B46C1"]
 
 TITLE_PT, BODY_PT, LEAD_PT, STAT_PT, LABEL_PT, CHART_PT, FOOTER_PT = 30, 20, 22, 44, 16, 14, 12
 AXIS_TITLE_PT = 18
+SMALL_PT = 18
 
 TEST_GROUPS = {"models": "Mô hình", "knowledge": "Tri thức", "data": "Dữ liệu", "pipeline": "Điều khiển",
                "app": "Hội thoại", "report_data": "Báo cáo"}
+
+# Bước minh hoạ CR trong demo: ở kịch bản 1, người dùng kéo thanh so sánh cặp này lên giá trị dưới đây.
+CR_DEMO = ("s1", "C3", "C4", 7.0)
 
 
 # ---------------------------------------------------------------- định dạng số (dấu chấm thập phân như báo cáo, app)
@@ -76,7 +84,11 @@ def f3(x: float) -> str:
 
 def saaty_label(v: float) -> str:
     # Cùng cách hiển thị với thanh trượt trong app.py.
-    return f"1/{round(1 / v)}" if v < 1 else str(int(v))
+    return f"1/{round(1 / v)}" if v < 1 - 1e-9 else str(int(round(v)))
+
+
+def shares(contributions) -> str:
+    return ", ".join(f"{g} {s:.0%}" for g, s in contributions)
 
 
 # ---------------------------------------------------------------- số liệu cho slide và demo
@@ -96,84 +108,79 @@ def _app_constant(name: str):
 
 def _top_rows(ranked: pd.DataFrame, n: int = 5) -> list[dict]:
     return [{"rank": int(r["rank"]), "name": r["name"], "club": r["current_club_name"], "age": float(r["age"]),
-             "price_m": float(r["market_value_in_eur"]) / 1e6, "c": float(r["topsis"]), "saw_rank": int(r["saw_rank"])}
+             "price_m": float(r["market_value_in_eur"]) / 1e6, "c": float(r["topsis"]), "saw_rank": int(r["saw_rank"]),
+             "top_goal": r["top_goal"]}
             for _, r in ranked.head(n).iterrows()]
 
 
-def _label(ranked: pd.DataFrame, pid) -> str:
-    # Nhãn của ô chọn cầu thủ trong tab So sánh (player_label trong app.py).
-    return f"{ranked.loc[pid, 'name']} ({ranked.loc[pid, 'current_club_name']})"
+def _sliders(hierarchy) -> list[tuple[str, str, str]]:
+    """(tầng, nhãn thanh trượt, giá trị) theo đúng thứ tự app.py vẽ ở tab ②."""
+    levels = [("Tầng 1 — các mục tiêu", hierarchy.goals)]
+    levels += [(f"Tầng 2 — tiêu chí của «{GOAL_NAME[g]}»", lv)
+               for g, lv in zip(hierarchy.goals.codes, hierarchy.locals)]
+    out = []
+    for title, lv in levels:
+        n = len(lv.codes)
+        out += [(title, f"{lv.names[i]} so với {lv.names[j]}", saaty_label(float(lv.matrix[i, j])))
+                for i in range(n) for j in range(i + 1, n)]
+    return out
+
+
+def _cr_demo(players: pd.DataFrame, run) -> dict:
+    key, a, b, value = CR_DEMO
+    p = run.preset
+    edited = {k: v for k, v in p.judgements.items() if set(k) != {a, b}} | {(a, b): value}
+    bad = build_hierarchy(p.request, p.goals, edited, p.excluded)
+    goal, level = next((g, lv) for g, lv in zip(bad.goals.codes, bad.locals) if a in lv.codes)
+    ha, hb, hv = level.hint()
+    fixed_j = {k: v for k, v in edited.items() if set(k) != {ha, hb}} | {(ha, hb): hv}
+    fixed = build_hierarchy(p.request, p.goals, fixed_j, p.excluded)
+    fixed_level = fixed.locals[fixed.goals.codes.index(goal)]
+    # Kịch bản demo nói "làm theo gợi ý một lần là nhất quán"; dữ liệu đổi mà điều đó sai thì build phải dừng.
+    assert not level.result.consistent and fixed.consistent, "Bước minh hoạ CR không còn đúng một lần sửa"
+    name = dict(zip(level.codes, level.names))
+    i, j = level.codes.index(ha), level.codes.index(hb)
+    candidates, _ = apply_constraints(players, p.request)
+    after = rank_candidates(candidates, fixed, p.request)
+    return {
+        "goal": GOAL_NAME[goal], "edit": f"{name[a]} so với {name[b]}", "a": name[a], "b": name[b],
+        "from": saaty_label(p.judgements[(a, b)]), "to": saaty_label(value), "cr": level.result.cr,
+        "hint": f"«{name[ha]}» so với «{name[hb]}»", "hint_slider": f"{name[ha]} so với {name[hb]}",
+        "hint_from": saaty_label(float(level.matrix[i, j])), "hint_to": saaty_label(hv),
+        "cr_after": fixed_level.result.cr,
+        "top1_after": after["name"].iloc[0],
+    }
 
 
 def demo_facts(players: pd.DataFrame, ctx: dict) -> dict:
     """Giá trị app hiển thị ở từng bước demo, tính bằng chính các hàm app.py gọi, theo đúng thứ tự thao tác."""
-    tab_labels = _app_constant("TAB_LABELS")
-    compare_default = _app_constant("COMPARE_DEFAULT")
-
-    default_req = Request()
-    default_cands, _ = apply_filters(players, default_req)
-    default_ranked = rank_candidates(default_cands, ahp(DEFAULT_PAIRWISE[default_req.position]).weights,
-                                     default_req.ideal_age)
-    picks = list(default_ranked.index[:compare_default])
-
-    out = {"tabs": tab_labels, "default": default_req, "scenarios": {}}
+    out = {"tabs": _app_constant("TAB_LABELS"), "scenario_top": _app_constant("SCENARIO_TOP"), "scenarios": {}}
     for key in SCENARIOS:
-        ranked, funnel, w, req = _run_scenario(players, key)
-        assert ranked["name"].iloc[0] == ctx[key]["sensitivity_c4"]["top1"], f"{key}: top-1 lệch với báo cáo"
-        res = ahp(DEFAULT_PAIRWISE[req.position])
+        run = run_scenario(players, key)
+        ranked, h = run.ranked, run.hierarchy
+        assert ranked["name"].iloc[0] == ctx[key]["explanations"][0]["name"], f"{key}: top-1 lệch với báo cáo"
         rho, overlap = topsis_saw_agreement(ranked)
-        sens = sensitivity(ranked, w, "C4")
+        # Tab ⑤ chọn sẵn mục tiêu đầu tiên; demo đọc khoảng ổn định của chính mục tiêu đó.
+        goal = h.goals.codes[0]
         out["scenarios"][key] = {
-            "req": req, "ranked": ranked, "top": _top_rows(ranked, compare_default),
-            "n": len(ranked), "removed": dict(zip(funnel["Luật"], funnel["Bị loại"].astype(int))),
-            "lambda_max": res.lambda_max, "ci": res.ci, "cr": res.cr, "rho": rho, "overlap": overlap,
-            "c4_weight": float(w[list(c.code for c in CRITERIA).index("C4")]), "c4_stable": sens.stable,
-            "c4_table": sens.table,
+            "run": run, "top": _top_rows(ranked), "n": len(ranked), "rho": rho, "overlap": overlap,
+            "removed": dict(zip(run.funnel["Ràng buộc"], run.funnel["Bị loại"].astype(int))),
+            "funnel": run.funnel, "sliders": _sliders(h), "levels": [h.goals, *h.locals],
+            "sens_goal": goal, "sens": goal_sensitivity(ranked, h, goal),
+            "ids": list(ranked.index),
         }
-
-    # Tab So sánh giữ các cầu thủ đã chọn nếu họ vẫn là ứng viên và chỉ chọn lại khi còn dưới 2 người
-    # (app.py), nên sau khi đổi ngân sách sang kịch bản 1, ô chọn không tự hiện đúng top-3.
-    s1 = out["scenarios"]["s1"]["ranked"]
-    kept = [pid for pid in picks if pid in set(s1.index)]
-    if len(kept) < len(picks) and len(kept) < 2:
-        kept = list(s1.index[:compare_default])
-    wanted = list(s1.index[:compare_default])
-    out["compare_shown"] = [_label(s1, pid) for pid in kept]
-    out["compare_add"] = [_label(s1, pid) for pid in wanted if pid not in kept]
-    out["compare_remove"] = [_label(s1, pid) for pid in kept if pid not in wanted]
-
-    # Bước minh hoạ CR ≥ 0.10 diễn ra sau kịch bản 2, khi 21 thanh trượt đang mang ma trận mặc định của hậu vệ.
-    req2 = out["scenarios"]["s2"]["req"]
-    base = DEFAULT_PAIRWISE[req2.position]
-    edits = {(0, 1): 9.0, (1, 2): 9.0, (0, 2): 1 / 9}
-    assert all(any(np.isclose(v, s) for s in SAATY_SCALE) for v in edits.values()), "Giá trị không có trên thanh trượt"
-    bad = base.astype(float).copy()
-    for (i, j), v in edits.items():
-        bad[i, j], bad[j, i] = v, 1 / v
-    res_bad = ahp(bad)
-    cands2, _ = apply_filters(players, req2)
-    ranked_bad = rank_candidates(cands2, res_bad.weights, req2.ideal_age)
-    out["inconsistent"] = {
-        "edits": [{"label": f"C{i + 1} so với C{j + 1}", "key": f"ahp_{i}_{j}", "from": saaty_label(float(base[i, j])),
-                   "to": saaty_label(v)} for (i, j), v in edits.items()],
-        "cr": res_bad.cr, "top1": ranked_bad["name"].iloc[0],
-    }
-    out["c1_vs_c2_attack"] = saaty_label(float(DEFAULT_PAIRWISE["Attack"][0, 1]))
+    assert out["scenarios"]["s1"]["sens_goal"] == SENSITIVITY_GOAL["s1"], "Tab ⑤ chọn sẵn mục tiêu khác báo cáo"
+    out["cr_demo"] = _cr_demo(players, out["scenarios"][CR_DEMO[0]]["run"])
+    k = out["scenario_top"]
+    out["common_top"] = len(set(out["scenarios"]["s1"]["ids"][:k]) & set(out["scenarios"]["s2"]["ids"][:k]))
     return out
 
 
 def slide_facts(players: pd.DataFrame, ctx: dict) -> dict:
-    e = ctx["extra"]
     outfield = players[players["position"].isin(POSITIONS)]
     by_league = pd.crosstab(outfield["league"], outfield["position"])[list(POSITIONS)]
     by_league = by_league.loc[by_league.sum(axis=1).sort_values().index]
-    s1_removed = {r["rule"]: r["removed"] for r in e["s1_funnel"]}
-    return {
-        "by_league": by_league,
-        "demo": demo_facts(players, ctx),
-        "s1_removed": s1_removed,
-        "n_leagues": len(LEAGUES),
-    }
+    return {"by_league": by_league, "demo": demo_facts(players, ctx), "n_leagues": len(LEAGUES)}
 
 
 # ---------------------------------------------------------------- nguyên tố vẽ
@@ -398,6 +405,40 @@ class Deck:
 
 # ---------------------------------------------------------------- nội dung từng slide
 
+def slide_no(builder) -> int:
+    return [b for b, _ in SLIDES].index(builder) + 1
+
+
+def bar_chart(slide, x, y, w, h, labels, values, colors, *, title=None, number_format="0.000", horizontal=True,
+              max_scale=None):
+    cd = CategoryChartData()
+    # Thanh ngang vẽ danh mục đầu tiên ở dưới cùng; đảo thứ tự để đọc từ trên xuống như bảng.
+    order = slice(None, None, -1) if horizontal else slice(None)
+    cd.categories = list(labels)[order]
+    cd.add_series("", list(values)[order])
+    kind = XL_CHART_TYPE.BAR_CLUSTERED if horizontal else XL_CHART_TYPE.COLUMN_CLUSTERED
+    chart = slide.shapes.add_chart(kind, Inches(x), Inches(y), Inches(w), Inches(h), cd).chart
+    _style_chart(chart, title)
+    plot = chart.plots[0]
+    plot.gap_width, plot.vary_by_categories = 40, False
+    for point, color in zip(plot.series[0].points, list(colors)[order]):
+        point.format.fill.solid()
+        point.format.fill.fore_color.rgb = rgb(color)
+    plot.has_data_labels = True
+    labels_ = plot.data_labels
+    labels_.font.size, labels_.font.bold = Pt(CHART_PT), True
+    labels_.number_format, labels_.number_format_is_linked = number_format, False
+    labels_.position = XL_LABEL_POSITION.OUTSIDE_END
+    chart.value_axis.visible = False
+    chart.value_axis.has_major_gridlines = False
+    chart.value_axis.minimum_scale = 0
+    if max_scale is not None:
+        chart.value_axis.maximum_scale = max_scale
+    _quiet_axis(chart.category_axis, gridlines=False)
+    chart.has_legend = False
+    return chart
+
+
 def s01_cover(deck: Deck, ctx: dict, f: dict) -> list[str]:
     slide = deck.new("Hệ trợ giúp quyết định chuyển nhượng cầu thủ bóng đá")
     band = shape(slide, MSO_SHAPE.RECTANGLE, 0, 0, SLIDE_W, 4.55, NAVY)
@@ -414,8 +455,8 @@ def s01_cover(deck: Deck, ctx: dict, f: dict) -> list[str]:
          size=18, margin=0)
     n = ctx["data"]["n_players"]
     text(slide, MARGIN, 3.45, CONTENT_W, 0.9,
-         [R(f"Lọc bằng luật, trọng số AHP, xếp hạng TOPSIS trên {n} cầu thủ của {f['n_leagues']} giải hàng đầu "
-            "châu Âu, mùa 2025/26", color=WHITE)], size=LEAD_PT, margin=0)
+         [R(f"CLB chọn mục tiêu → cây AHP hai tầng → xếp hạng TOPSIS trên {n} cầu thủ của {f['n_leagues']} giải hàng "
+            "đầu châu Âu, mùa 2025/26", color=WHITE)], size=LEAD_PT, margin=0)
     text(slide, MARGIN, 4.95, 7.2, 1.8,
          ["Thành viên 1: …… — MSSV ……", "Thành viên 2: …… — MSSV ……", "Giảng viên hướng dẫn: ……"],
          size=BODY_PT, margin=0, after=10)
@@ -425,8 +466,9 @@ def s01_cover(deck: Deck, ctx: dict, f: dict) -> list[str]:
     return [
         "Chào thầy và các bạn, nhóm em xin trình bày đề tài Hệ trợ giúp quyết định chuyển nhượng cầu thủ bóng đá.",
         f"Hệ thống giúp một CLB chọn cầu thủ trong {n} cầu thủ của {f['n_leagues']} giải hàng đầu châu Âu mùa "
-        "2025/26: lọc bằng luật, lấy trọng số bằng AHP và xếp hạng bằng TOPSIS.",
-        "Em trình bày bài toán, dữ liệu và kiến trúc; bạn thứ hai trình bày mô hình, demo và kết quả thử nghiệm.",
+        "2025/26: CLB chọn mục tiêu, hệ dựng cây AHP hai tầng từ lựa chọn đó rồi xếp hạng bằng TOPSIS.",
+        "Em trình bày bài toán, phần điều chỉnh sau góp ý giữa kỳ và cách mô hình hoá; bạn thứ hai trình bày mô hình, "
+        "demo và kết quả.",
     ]
 
 
@@ -435,15 +477,16 @@ def s02_problem(deck: Deck, ctx: dict, f: dict) -> list[str]:
     text(slide, MARGIN, TOP + 0.1, 7.2, 5.3, [
         [R("Người ra quyết định: ", bold=True), R("giám đốc thể thao, bộ phận tuyển trạch của CLB")],
         [R("Quyết định: ", bold=True), R("chọn một cầu thủ cho một vị trí trong kỳ chuyển nhượng hè 2026")],
-        [R("Loại quyết định: ", bold=True), R("chiến thuật, bán cấu trúc; tiêu chí đo được, mức quan trọng do người "
-                                              "dùng đặt")],
-        [R("Mô hình O = f(cv, uv): ", bold=True), R("cv là cầu thủ được chọn; uv là ngân sách, giá, hợp đồng, "
-                                                     "phong độ")],
+        [R("Loại quyết định: ", bold=True), R("chiến thuật, bán cấu trúc; mục tiêu và mức ưu tiên do CLB đặt")],
+        [R("Mô hình O = f(cv, uv): ", bold=True), R("cv là cầu thủ được chọn; uv là giá, hợp đồng, phong độ, "
+                                                     "đội hình hiện có")],
         [R("Ra quyết định đa thuộc tính: ", bold=True), R("chọn một phương án trong tập A = {A₁, …, Aₘ}")],
     ], size=BODY_PT, bullets=True, after=14)
-    n, k, m = ctx["data"]["n_players"], ctx["extra"]["kb"]["n_criteria"], ctx["s1"]["n_candidates"]
-    stats = [(str(n), "cầu thủ ra sân mùa 2025/26"), (str(k), "tiêu chí xung đột nhau"),
-             (str(m), "ứng viên vẫn còn sau lọc (kịch bản 1)")]
+    kb = ctx["kb"]
+    n, m = ctx["data"]["n_players"], ctx["s1"]["n_candidates"]
+    stats = [(str(n), "cầu thủ ra sân mùa 2025/26"),
+             (f"{kb['n_goals']} · {kb['n_criteria']}", "mục tiêu · tiêu chí để CLB chọn"),
+             (str(m), "ứng viên sau ràng buộc (kịch bản 1)")]
     x, w, h, gap = 8.3, SLIDE_W - MARGIN - 8.3, 1.62, 0.22
     for i, (value, label) in enumerate(stats):
         y = TOP + 0.1 + i * (h + gap)
@@ -454,81 +497,89 @@ def s02_problem(deck: Deck, ctx: dict, f: dict) -> list[str]:
     return [
         "Người ra quyết định là giám đốc thể thao cùng bộ phận tuyển trạch, cần chọn một cầu thủ cho một vị trí "
         "trong kỳ chuyển nhượng hè 2026.",
-        f"Bài toán khó vì tập phương án lớn: {n} cầu thủ, và ngay kịch bản tiền đạo dưới "
-        f"{short(SCENARIOS['s1'][1].max_budget_m)} triệu euro vẫn còn {m} ứng viên sau lọc.",
-        f"{k} tiêu chí lại xung đột nhau, cầu thủ ghi bàn tốt thường đắt, cầu thủ trẻ thì ít kinh nghiệm.",
-        "Tiêu chí đo được bằng số liệu nhưng mức quan trọng do người dùng chủ quan đặt, nên đây là quyết định "
-        "chiến thuật, bán cấu trúc, đúng phạm vi của hệ trợ giúp quyết định.",
+        f"Tập phương án lớn: {n} cầu thủ; ngay kịch bản 1, sau các ràng buộc vẫn còn {m} ứng viên.",
+        "Điều quan trọng là mỗi CLB theo đuổi mục tiêu khác nhau: có CLB cần người đá được ngay, có CLB muốn đầu tư "
+        f"dài hạn hay tiết kiệm. Vì vậy hệ thống có {kb['n_goals']} mục tiêu với {kb['n_criteria']} tiêu chí để CLB "
+        "chọn, và mức ưu tiên do chính CLB đặt.",
+        "Đây là quyết định chiến thuật, bán cấu trúc, đúng phạm vi của hệ trợ giúp quyết định.",
     ]
 
 
-def s03_goals(deck: Deck, ctx: dict, f: dict) -> list[str]:
-    slide = deck.new("Mục tiêu")
-    k, tests = ctx["extra"]["kb"]["n_criteria"], ctx["extra"]["tests"]["total"]
-    goals = [
-        ("Đủ 4 hệ con của bài giảng", "Quản trị dữ liệu, tri thức, mô hình và hội thoại (tr. 158)"),
-        ("Dùng phương pháp của môn", f"Bảng quyết định {k} tiêu chí: Hội, Loại bỏ dần, Trội, AHP, TOPSIS, SAW"),
-        ("Theo 3 giai đoạn của Simon", "Tìm hiểu → phân tích → lựa chọn, có phân tích độ nhạy"),
-        ("Kiểm chứng được", f"Ví dụ bài giảng, tính tay 5 cầu thủ, {tests} ca kiểm thử tự động"),
+def s03_feedback(deck: Deck, ctx: dict, f: dict) -> list[str]:
+    slide = deck.new("Góp ý giữa kỳ và điều chỉnh")
+    lw = 4.2
+    card(slide, MARGIN, TOP + 0.05, lw, 4.25, NAVY_TINT)
+    text(slide, MARGIN + 0.25, TOP + 0.2, lw - 0.5, 4.0, [
+        R("Góp ý của thầy", bold=True, color=NAVY),
+        R("Tiêu chí đánh giá không liên quan đến lựa chọn của người dùng, như do người dựng hệ thống tự đặt",
+          italic=True),
+        R("Những gì người dùng nhập chỉ là bộ lọc trước, không tham gia vào quyết định", italic=True),
+    ], size=SMALL_PT, margin=0, after=14)
+    rows = [
+        ["Khía cạnh", "Bản giữa kỳ", "Bản cuối kỳ"],
+        ["Tiêu chí", "Cố định, như nhau cho mọi người",
+         "CLB chọn mục tiêu; hệ dựng cây tiêu chí theo mục tiêu, vị trí"],
+        ["Trọng số", "Ma trận AHP mặc định của nhóm", "Mọi cặp bắt đầu ở 1; người dùng so sánh hai tầng"],
+        ["Ngân sách, tuổi", "Luật lọc bắt buộc", "Tiêu chí được chấm điểm; chỉ thành ràng buộc khi người dùng bật"],
+        ["Đội hình CLB", "Không dùng", "Gợi ý mục tiêu; giải thích so với đội hiện có"],
     ]
-    w, h, gx, gy = (CONTENT_W - 0.3) / 2, 1.95, 0.3, 0.25
-    for i, (head, body) in enumerate(goals):
-        x, y = MARGIN + (i % 2) * (w + gx), TOP + 0.1 + (i // 2) * (h + gy)
-        card(slide, x, y, w, h, NAVY_TINT)
-        circle_number(slide, x + 0.25, y + 0.25, 0.6, str(i + 1))
-        text(slide, x + 1.05, y + 0.22, w - 1.3, 0.5, [R(head, bold=True, color=NAVY)], size=LEAD_PT, margin=0, after=0)
-        text(slide, x + 1.05, y + 0.78, w - 1.3, 1.1, [body], size=BODY_PT, margin=0, after=0)
-    n_gk = ctx["extra"]["data"]["n_goalkeepers"]
-    text(slide, MARGIN, TOP + 0.1 + 2 * h + 2 * gy + 0.05, CONTENT_W, 0.85, [
-        [R("Phạm vi: ", bold=True, color=GREEN),
-         R(f"tiền đạo, tiền vệ, hậu vệ; không dự đoán giá, không dùng học máy; {n_gk} thủ môn nằm ngoài phạm vi "
-           "vì dữ liệu không có chỉ số chuyên môn")]], size=BODY_PT, margin=0)
+    x = MARGIN + lw + 0.3
+    table(slide, x, TOP + 0.05, [1.75, 2.45, SLIDE_W - MARGIN - x - 4.2], rows, row_h=0.85, size=LABEL_PT)
+    common = ctx["cmp"]["common_top10"]
+    y = TOP + 4.6
+    card(slide, MARGIN, y, CONTENT_W, BOTTOM - y, GREEN_TINT)
+    text(slide, MARGIN + 0.3, y, CONTENT_W - 0.6, BOTTOM - y, [
+        [R("Kiểm chứng: ", bold=True, color=GREEN),
+         R(f"hai CLB cùng cần tiền đạo, cùng {short(SCENARIOS['s1'].request.budget_m)} tr € nhưng khác mục tiêu → "
+           f"{common}/10 cầu thủ chung trong top-10 (slide {slide_no(s16_compare)})")],
+    ], size=BODY_PT, anchor=MSO_ANCHOR.MIDDLE, margin=0, after=0)
     return [
-        "Nhóm đặt bốn mục tiêu.",
-        "Thứ nhất, hệ thống có đủ bốn hệ con theo bài giảng; thứ hai, bài toán được mô hình hoá thành bảng "
-        f"quyết định {k} tiêu chí và giải bằng đúng các phương pháp của môn.",
-        "Thứ ba, giao diện đi theo ba giai đoạn ra quyết định của Simon và có phân tích độ nhạy.",
-        f"Thứ tư, mọi kết quả kiểm chứng được bằng ví dụ bài giảng, ví dụ tính tay và {tests} ca kiểm thử; "
-        f"{n_gk} thủ môn nằm ngoài phạm vi vì dữ liệu không có chỉ số chuyên môn cho họ.",
+        "Ở buổi giữa kỳ, thầy nhận xét rằng tiêu chí đánh giá không liên quan đến lựa chọn của người dùng, giống như "
+        "người dựng hệ thống tự đặt, còn những gì người dùng nhập chỉ là bộ lọc trước chứ không tham gia vào quyết "
+        "định.",
+        "Nhóm sửa lại mô hình theo cấu trúc phân cấp của AHP ở trang 104 bài giảng: đích, mục tiêu, tiêu chí.",
+        "Giờ CLB chọn mục tiêu và hệ thống dựng cây tiêu chí từ lựa chọn đó; mọi so sánh cặp bắt đầu ở mức ngang "
+        "nhau nên trọng số hoàn toàn do người dùng quyết định.",
+        "Ngân sách và tuổi chuyển thành tiêu chí được chấm điểm; chúng chỉ là ràng buộc khi người dùng chủ động bật.",
+        f"Phép thử trực tiếp: hai CLB cùng nhu cầu nhưng khác mục tiêu nhận hai danh sách không trùng ai trong "
+        f"top-10, như slide {slide_no(s16_compare)} sẽ trình bày.",
     ]
 
 
 def s04_process(deck: Deck, ctx: dict, f: dict) -> list[str]:
     slide = deck.new("Quá trình và môi trường ra quyết định")
-    # Tên giai đoạn và tab lấy từ report_data (đã được test đối chiếu với TAB_LABELS của app.py).
-    summary = {"Tìm hiểu": "Nhập nhu cầu, xem dữ liệu", "Phân tích": "Lọc, kiểm tra trội, AHP",
-               "Lựa chọn": "TOPSIS, SAW, độ nhạy"}
     fills = [NAVY, STEEL, GREEN]
     w, gap = (CONTENT_W - 0.3) / 3, 0.15
-    for i, (phase, _, sidebar, tab_nums, _) in enumerate(PROCESS_STEPS):
+    for i, (phase, body, tab_nums, _) in enumerate(PROCESS_STEPS):
         x = MARGIN + i * (w + gap)
         kind = MSO_SHAPE.PENTAGON if i == 0 else MSO_SHAPE.CHEVRON
         shape(slide, kind, x, TOP + 0.05, w + (0.15 if i < 2 else 0), 0.65, fills[i],
               paras=[R(phase, bold=True, color=WHITE)], size=LEAD_PT, align=PP_ALIGN.CENTER,
               anchor=MSO_ANCHOR.MIDDLE, after=0)
-        text(slide, x + 0.1, TOP + 0.85, w - 0.2, 0.45, [summary[phase]], size=BODY_PT, margin=0, after=0)
-        lines = ([sidebar] if sidebar else []) + [f"Tab {n}: {PROCESS_TABS[n]}" for n in tab_nums]
-        text(slide, x + 0.1, TOP + 1.35, w - 0.2, 1.1, [R(s, bold=True, color=fills[i]) for s in lines],
-             size=BODY_PT, margin=0, after=2)
-    y0 = 4.05
+        text(slide, x + 0.1, TOP + 0.85, w - 0.2, 1.35, body.split("\n"), size=LABEL_PT, margin=0, after=2)
+        text(slide, x + 0.1, TOP + 2.2, w - 0.2, 0.9, [R(f"Tab {PROCESS_TABS[n]}", bold=True, color=fills[i])
+                                                       for n in tab_nums], size=LABEL_PT, margin=0, after=0)
+    y0 = 4.35
     text(slide, MARGIN, y0, CONTENT_W, 0.45, [R("Môi trường ra quyết định (bài giảng tr. 33)", bold=True, color=NAVY)],
          size=LEAD_PT, margin=0, after=0)
-    factors = [("Tác động", "Ngân sách, vị trí → luật lọc"), ("Tổ chức", "Chiến lược CLB → ma trận AHP, tuổi lý tưởng"),
-               ("Ngoại cảnh", "Thị trường biến động → C5, C6"), ("Thông tin", "Giá ước tính, dữ liệu thiếu → gắn cờ")]
+    factors = [("Tác động", "Vị trí, ngân sách → tiêu chí C7 hoặc ràng buộc"),
+               ("Tổ chức", "Chiến lược CLB → mục tiêu, so sánh cặp"),
+               ("Ngoại cảnh", "Thị trường → C6 xu hướng giá, C7 giá"),
+               ("Thông tin", "Dữ liệu thiếu → điền mặc định, nhận xét")]
     tw, tg = (CONTENT_W - 3 * 0.25) / 4, 0.25
     for i, (head, body) in enumerate(factors):
         x = MARGIN + i * (tw + tg)
-        card(slide, x, y0 + 0.6, tw, 2.05, GREEN_TINT)
-        text(slide, x + 0.2, y0 + 0.75, tw - 0.4, 0.45, [R(head, bold=True, color=GREEN)], size=BODY_PT, margin=0,
+        card(slide, x, y0 + 0.55, tw, BOTTOM - y0 - 0.55, GREEN_TINT)
+        text(slide, x + 0.2, y0 + 0.65, tw - 0.4, 0.4, [R(head, bold=True, color=GREEN)], size=SMALL_PT, margin=0,
              after=0)
-        text(slide, x + 0.2, y0 + 1.22, tw - 0.4, 1.35, [body], size=BODY_PT, margin=0, after=0)
+        text(slide, x + 0.2, y0 + 1.07, tw - 0.4, BOTTOM - y0 - 1.15, [body], size=LABEL_PT, margin=0, after=0)
     return [
-        "Luồng làm việc của hệ thống đi đúng ba giai đoạn ra quyết định của Simon.",
-        "Giai đoạn tìm hiểu diễn ra ở thanh bên và tab Dữ liệu; phân tích ở tab Lọc ứng viên và tab Trọng số AHP; "
-        "lựa chọn ở ba tab Xếp hạng, So sánh và Độ nhạy.",
-        "Môi trường ra quyết định có bốn nhóm yếu tố: tác động là ngân sách và vị trí, tổ chức là chiến lược của CLB, "
-        "ngoại cảnh là thị trường biến động, thông tin là dữ liệu Transfermarkt chỉ mang tính ước tính.",
-        "Mỗi nhóm yếu tố đều có chỗ phản ánh trong hệ thống, như luật lọc, ma trận AHP hay các tiêu chí C5, C6.",
+        "Luồng làm việc đi đúng ba giai đoạn ra quyết định của Simon, mỗi giai đoạn ứng với một số tab.",
+        "Tìm hiểu ở tab Bài toán CLB: người dùng nêu CLB, vị trí, ngân sách, hồ sơ mong muốn và xem đội hiện có.",
+        "Phân tích ở tab Mục tiêu và trọng số: chọn mục tiêu, hệ dựng cây và người dùng so sánh cặp hai tầng.",
+        "Lựa chọn ở ba tab Xếp hạng, Kịch bản và Độ nhạy.",
+        "Bốn nhóm yếu tố của môi trường ra quyết định đều có chỗ phản ánh: tổ chức là chiến lược CLB, thể hiện qua "
+        "mục tiêu và so sánh cặp; ngoại cảnh là thị trường, qua xu hướng giá và giá so với ngân sách.",
     ]
 
 
@@ -543,7 +594,7 @@ def s05_data(deck: Deck, ctx: dict, f: dict) -> list[str]:
     frame = slide.shapes.add_chart(XL_CHART_TYPE.BAR_STACKED, Inches(MARGIN), Inches(TOP), Inches(6.9),
                                    Inches(BOTTOM - TOP), cd)
     chart = frame.chart
-    _style_chart(chart, f"{x['n_outfield']} cầu thủ (trừ thủ môn) theo giải, vị trí")
+    _style_chart(chart, f"{d['n_outfield']} cầu thủ (trừ thủ môn) theo giải, vị trí")
     plot = chart.plots[0]
     plot.gap_width, plot.overlap = 45, 100
     plot.has_data_labels = True
@@ -564,412 +615,533 @@ def s05_data(deck: Deck, ctx: dict, f: dict) -> list[str]:
     miss, (lo, hi) = d["missing"], ctx["extra"]["pipeline"]["clip"]
     text(slide, 7.85, TOP + 0.1, SLIDE_W - MARGIN - 7.85, BOTTOM - TOP - 0.1, [
         "Transfermarkt (Kaggle, CC0), cập nhật 06/07/2026",
-        f"{d['n_players']} cầu thủ ra sân mùa 2025/26; {x['n_goalkeepers']} thủ môn bị loại",
-        f"Thiếu giá trị thị trường ({miss['market_value']}): loại khỏi tập phương án",
+        f"{d['n_players']} cầu thủ ra sân mùa 2025/26; {d['n_goalkeepers']} thủ môn ngoài phạm vi",
+        f"Thiếu giá trị thị trường ({miss['market_value']}): ràng buộc hệ thống loại",
         f"Thiếu hợp đồng ({miss['contract']}), biến động giá ({miss['value_change']}), số trận ĐTQG "
-        f"({miss['caps']}): điền mặc định, gắn cờ",
-        f"Biến động giá tới +{x['vc_max']:.0f}% → chặn C5 trong [{lo:.0f}; {hi:.0f}]",
-    ], size=BODY_PT, bullets=True, after=12)
+        f"({miss['caps']}), chiều cao ({miss['height']}): điền mặc định",
+        f"Thiếu chân thuận ({miss['foot']}): không khớp yêu cầu nào",
+        f"Biến động giá tới +{x['vc_max']:.0f}% → chặn C6 trong [{lo:.0f}; {hi:.0f}]",
+    ], size=SMALL_PT, bullets=True, after=10)
     return [
         "Dữ liệu lấy từ bộ Transfermarkt công khai trên Kaggle, cập nhật ngày 6 tháng 7 năm 2026.",
         f"Bảng của nhóm có {d['n_players']} cầu thủ đã ra sân ở {f['n_leagues']} giải hàng đầu mùa 2025/26; "
-        f"{x['n_goalkeepers']} thủ môn bị loại vì không có chỉ số chuyên môn, còn lại {x['n_outfield']} cầu thủ "
+        f"{d['n_goalkeepers']} thủ môn nằm ngoài phạm vi vì không có chỉ số chuyên môn, còn {d['n_outfield']} cầu thủ "
         "như biểu đồ.",
-        f"{miss['market_value']} cầu thủ thiếu giá trị thị trường bị loại vì không kiểm tra được ngân sách; "
-        "thiếu hợp đồng, biến động giá hay số trận đội tuyển thì được điền mặc định và gắn cờ để nêu trong nhận xét.",
-        f"Biến động giá có ngoại lai tới cộng {x['vc_max']:.0f} phần trăm, nên C5 được chặn trong khoảng "
-        f"{lo:.0f} đến {hi:.0f} phần trăm.",
+        f"{miss['market_value']} cầu thủ thiếu giá trị thị trường bị một ràng buộc hệ thống loại, vì không đánh giá "
+        "được giá; các trường thiếu khác được điền giá trị mặc định.",
+        f"Biến động giá có ngoại lai tới cộng {x['vc_max']:.0f} phần trăm, nên tiêu chí xu hướng giá C6 được chặn "
+        f"trong khoảng {lo:.0f} đến {hi:.0f} phần trăm.",
     ]
 
 
 def s06_architecture(deck: Deck, ctx: dict, f: dict) -> list[str]:
     slide = deck.new("Kiến trúc 4 hệ con")
-    kb = ctx["extra"]["kb"]
+    kb = ctx["kb"]
     n_tabs = len(f["demo"]["tabs"])
     cx = SLIDE_W / 2
     card(slide, cx - 2.3, TOP, 4.6, 0.62, None, line=NAVY, paras=[R("Người ra quyết định", bold=True, color=NAVY)],
          size=BODY_PT, align=PP_ALIGN.CENTER, anchor=MSO_ANCHOR.MIDDLE, after=0)
-    card(slide, cx - 3.8, TOP + 0.95, 7.6, 1.0, NAVY,
+    card(slide, cx - 4.3, TOP + 0.95, 8.6, 1.0, NAVY,
          paras=[R("Hệ con quản trị hội thoại", bold=True, color=WHITE),
-                R(f"app.py: giao diện Streamlit, thanh bên + {n_tabs} tab", color=WHITE)],
+                R(f"app.py, presets.py: Streamlit {n_tabs} tab theo Simon, kịch bản mẫu", color=WHITE)],
          size=BODY_PT, align=PP_ALIGN.CENTER, anchor=MSO_ANCHOR.MIDDLE, after=2)
     arrow(slide, cx, TOP + 0.62, cx, TOP + 0.95)
     boxes = [
-        ("Quản trị mô hình", "models.py, pipeline.py", "AHP, chuẩn hoá, TOPSIS, SAW, Trội, độ nhạy"),
+        ("Quản trị mô hình", "models.py, hierarchy.py, pipeline.py",
+         "AHP hai tầng, hàm giá trị, TOPSIS, SAW, Trội, độ nhạy"),
         ("Quản trị tri thức", "knowledge.py",
-         f"{kb['n_criteria']} tiêu chí, {kb['n_filter']} luật lọc, {kb['n_insight']} luật nhận xét, ma trận AHP"),
-        ("Quản trị dữ liệu", "data.py", "Nạp, làm sạch, điền thiếu, danh mục dữ liệu"),
+         f"{kb['n_goals']} mục tiêu, {kb['n_criteria']} tiêu chí, {kb['n_constraints']} ràng buộc, "
+         f"{kb['n_suggestions']} luật gợi ý, {kb['n_insights']} luật nhận xét"),
+        ("Quản trị dữ liệu", "data.py", "Nạp, làm sạch, điền thiếu, đội hình theo CLB"),
     ]
-    w, gap, y, h = (CONTENT_W - 0.5) / 3, 0.25, TOP + 2.35, 1.95
+    w, gap, y, h = (CONTENT_W - 0.5) / 3, 0.25, TOP + 2.3, 2.15
     for i, (head, module, body) in enumerate(boxes):
         x = MARGIN + i * (w + gap)
         card(slide, x, y, w, h, GREEN_TINT)
         text(slide, x + 0.2, y + 0.12, w - 0.4, h - 0.2, [
-            R(head, bold=True, color=GREEN), R(module, bold=True, color=NAVY), body], size=BODY_PT, margin=0, after=4)
+            R(head, bold=True, color=GREEN), R(module, bold=True, color=NAVY), body], size=SMALL_PT, margin=0, after=4)
         arrow(slide, cx + (x + w / 2 - cx) * 0.45, TOP + 1.95, x + w / 2, y)
     src_x = MARGIN + 2 * (w + gap)
-    card(slide, src_x, BOTTOM - 0.62, w, 0.62, None, line=MUTED,
-         paras=[R("players_big5.csv (Transfermarkt)", color=INK)], size=BODY_PT - 2, align=PP_ALIGN.CENTER,
+    card(slide, src_x, BOTTOM - 0.55, w, 0.55, None, line=MUTED,
+         paras=[R("players_big5.csv (Transfermarkt)", color=INK)], size=LABEL_PT, align=PP_ALIGN.CENTER,
          anchor=MSO_ANCHOR.MIDDLE, after=0, margin=0.05)
-    arrow(slide, src_x + w / 2, BOTTOM - 0.62, src_x + w / 2, y + h)
-    text(slide, MARGIN, BOTTOM - 0.62, 2 * w + gap, 0.62,
-         [R("models.py chỉ dùng numpy, pandas: kiểm thử độc lập", italic=True, color=MUTED)],
-         size=BODY_PT, anchor=MSO_ANCHOR.MIDDLE, margin=0, after=0)
+    arrow(slide, src_x + w / 2, BOTTOM - 0.55, src_x + w / 2, y + h)
+    text(slide, MARGIN, BOTTOM - 0.55, 2 * w + gap, 0.55,
+         [R("Hệ con mô hình chỉ dùng numpy, pandas: kiểm thử độc lập với giao diện", italic=True, color=MUTED)],
+         size=LABEL_PT, anchor=MSO_ANCHOR.MIDDLE, margin=0, after=0)
     return [
-        "Kiến trúc theo đúng bốn hệ con của bài giảng ở trang 158, mỗi hệ con là một mô-đun Python.",
-        f"Hệ con hội thoại là app.py, giao diện Streamlit có thanh bên và {n_tabs} tab, đứng giữa người dùng và ba "
-        "hệ con còn lại.",
-        "Hệ con mô hình chứa AHP, chuẩn hoá, TOPSIS, SAW, Trội và độ nhạy dưới dạng hàm thuần trên numpy, nên kiểm "
-        "thử được độc lập với giao diện.",
-        f"Cơ sở tri thức khai báo luật thành dữ liệu: {kb['n_filter']} luật lọc, {kb['n_insight']} luật nhận xét và "
-        "ba ma trận AHP mặc định; hệ con dữ liệu nạp, làm sạch và điền giá trị thiếu.",
+        "Kiến trúc theo đúng bốn hệ con của bài giảng ở trang 158, mỗi hệ con là một nhóm mô-đun Python.",
+        f"Hệ con hội thoại là giao diện Streamlit với {n_tabs} tab theo các giai đoạn của Simon, kèm hai kịch bản mẫu.",
+        "Hệ con mô hình gồm AHP hai tầng, các hàm giá trị, TOPSIS, SAW, kiểm tra trội và độ nhạy, viết thành hàm "
+        "thuần nên kiểm thử được độc lập.",
+        f"Cơ sở tri thức khai báo dưới dạng dữ liệu: {kb['n_goals']} mục tiêu, {kb['n_criteria']} tiêu chí, "
+        f"{kb['n_constraints']} ràng buộc, {kb['n_suggestions']} luật gợi ý mục tiêu và {kb['n_insights']} luật "
+        "nhận xét; hệ con dữ liệu nạp, làm sạch và lấy đội hình hiện có của CLB.",
     ]
 
 
-def s07_criteria(deck: Deck, ctx: dict, f: dict) -> list[str]:
-    slide = deck.new("Tiêu chí và chuẩn hoá")
-    kind_vi = {"benefit": "Lợi ích", "cost": "Giá", "target": "Không đơn điệu"}
-    rows = [["Mã", "Tiêu chí", "Loại"]] + [[c.code, c.name, kind_vi[c.kind]] for c in CRITERIA]
-    table(slide, MARGIN, TOP + 0.05, [0.85, 3.9, 2.25], rows, row_h=0.5)
-    x, w = 8.0, SLIDE_W - MARGIN - 8.0
-    formulas = [("Lợi ích (min–max)", "r = (x − min) / (max − min)"),
-                ("Giá", "r = (max − x) / (max − min)"),
-                ("Không đơn điệu (C3, tuổi)", "r = exp(−z²/2), z = (x − x⁰) / σ")]
-    h, gap = 1.05, 0.18
-    for i, (head, formula) in enumerate(formulas):
+def s07_hierarchy(deck: Deck, ctx: dict, f: dict) -> list[str]:
+    slide = deck.new("Cây mục tiêu – tiêu chí do CLB chọn")
+    cx, root_w, root_y = SLIDE_W / 2, 7.4, TOP - 0.15
+    shape(slide, MSO_SHAPE.ROUNDED_RECTANGLE, cx - root_w / 2, root_y, root_w, 0.55, INK, radius=0.15,
+          paras=[R("ĐÍCH: chọn cầu thủ phù hợp nhất với mục tiêu của CLB", bold=True, color=WHITE)], size=SMALL_PT,
+          align=PP_ALIGN.CENTER, anchor=MSO_ANCHOR.MIDDLE, after=0)
+    gap = 0.2
+    gw, gy = (CONTENT_W - 4 * gap) / 5, TOP + 0.75
+    for i, g in enumerate(GOALS):
+        x = MARGIN + i * (gw + gap)
+        arrow(slide, cx, root_y + 0.55, x + gw / 2, gy)
+        shape(slide, MSO_SHAPE.ROUNDED_RECTANGLE, x, gy, gw, 0.55, GOAL_COLOR[g.code], radius=0.15,
+              paras=[R(f"{g.code} {g.name}", bold=True, color=WHITE)], size=15, align=PP_ALIGN.CENTER,
+              anchor=MSO_ANCHOR.MIDDLE, after=0, margin=0.03)
+        names = [R(f"{c.code} {c.name}", color=GOAL_COLOR[g.code]) for c in CRITERIA if c.goal == g.code]
+        text(slide, x, gy + 0.65, gw, 2.0, names, size=LABEL_PT, margin=0.03, after=3)
+    by_code = {c.code: c for c in CRITERIA}
+    assert set(by_code["C1"].positions) == {"Attack", "Midfield"} and by_code["C2"].positions == ("Defender",)
+    profile = [c.code for c in CRITERIA if c.goal == "M5"]
+    n1, n2 = (len(ctx[k]["hierarchy"]["codes"]) for k in ("s1", "s2"))
+    g1, g2 = (len(ctx[k]["goals"]) for k in ("s1", "s2"))
+    cards = [
+        ("CLB chọn mục tiêu", "Chỉ tiêu chí của các mục tiêu được chọn vào bảng quyết định"),
+        ("Tiêu chí theo vị trí", f"C1 cho tiền đạo, tiền vệ; C2 cho hậu vệ; {profile[0]}–{profile[-1]} khi nêu hồ sơ"),
+        ("Hai kịch bản", f"KB1: {g1} mục tiêu → {n1} tiêu chí; KB2: {g2} mục tiêu → {n2} tiêu chí"),
+    ]
+    w, gap, y = (CONTENT_W - 0.5) / 3, 0.25, 5.0
+    for i, (head, body) in enumerate(cards):
+        x = MARGIN + i * (w + gap)
+        card(slide, x, y, w, BOTTOM - y, NAVY_TINT)
+        text(slide, x + 0.2, y + 0.1, w - 0.4, BOTTOM - y - 0.15, [R(head, bold=True, color=NAVY), body],
+             size=SMALL_PT, margin=0, after=4)
+    return [
+        "Đây là thay đổi chính sau giữa kỳ: cấu trúc phân cấp của AHP ở trang 104 bài giảng, gồm đích, mục tiêu và "
+        "tiêu chí.",
+        f"Đích là chọn cầu thủ phù hợp nhất với mục tiêu của CLB; có {ctx['kb']['n_goals']} mục tiêu, mỗi mục tiêu "
+        "gom các tiêu chí đo được.",
+        "Người dùng chọn mục tiêu nào thì chỉ tiêu chí của mục tiêu đó vào bảng quyết định; tiêu chí còn phụ thuộc "
+        "vị trí, ví dụ hậu vệ được chấm kỷ luật thay vì bàn thắng và kiến tạo.",
+        f"Kịch bản 1 chọn {g1} mục tiêu nên có {n1} tiêu chí, kịch bản 2 chọn {g2} mục tiêu nên có {n2} tiêu chí: "
+        "bảng quyết định thay đổi theo lựa chọn của người dùng.",
+    ]
+
+
+def s08_suggestion(deck: Deck, ctx: dict, f: dict) -> list[str]:
+    slide = deck.new("Gợi ý mục tiêu từ tình hình CLB")
+    rows = [["Luật", "Điều kiện", "Gợi ý"]] + [[r.code, r.condition, GOAL_NAME[r.goal]] for r in SUGGESTION_RULES]
+    table(slide, MARGIN, TOP + 0.05, [0.75, 5.05, 2.0], rows, row_h=0.78, size=15)
+    rule_of = {GOAL_NAME[r.goal]: r.code for r in SUGGESTION_RULES}
+    x, w = MARGIN + 7.8 + 0.3, SLIDE_W - MARGIN - (MARGIN + 7.8 + 0.3)
+    h, gap = 2.35, 0.2
+    notes = []
+    for i, key in enumerate(SCENARIOS):
+        s = ctx[key]
+        sq = s["squad"]
+        suggested = [g for g, _ in s["suggestions"]]
+        added = [g for g in s["goals"] if g not in suggested]
+        dropped = [g for g in suggested if g not in s["goals"]]
+        assert not dropped, "Slide 8 giả định người dùng giữ mọi gợi ý"
+        choice = f"Chọn thêm: {', '.join(added)}" if added else "Chọn đúng các gợi ý"
         y = TOP + 0.05 + i * (h + gap)
-        card(slide, x, y, w, h, NAVY_TINT)
-        text(slide, x + 0.2, y + 0.08, w - 0.4, h - 0.1, [R(head, bold=True, color=GREEN), formula],
-             size=BODY_PT, margin=0, after=2)
-    lo, hi = ctx["extra"]["pipeline"]["clip"]
-    n_zero = ctx["extra"]["data"]["n_zero_ga"]
-    text(slide, x, TOP + 0.05 + 3 * (h + gap), w, 1.5, [
-        f"C1 = 0 ở {n_zero} cầu thủ, C5 có giá trị âm: x/x* và 1/x không dùng được",
-        f"C5 chặn trong [{lo:.0f}; {hi:.0f}]; cột hằng: r = 1",
-    ], size=BODY_PT, bullets=True, after=8)
+        card(slide, x, y, w, h, NAVY_TINT if i == 0 else GREEN_TINT)
+        text(slide, x + 0.2, y + 0.1, w - 0.4, h - 0.15, [
+            R(s["club"], bold=True, color=NAVY),
+            f"{sq['n']} tiền đạo · tuổi TB {sq['mean_age']:.1f} · {sq['expiring']} hết HĐ ≤ 1 năm",
+            "→ " + ", ".join(f"{g} ({rule_of[g]})" for g in suggested),
+            R(choice, bold=True, color=GREEN),
+        ], size=LABEL_PT, margin=0, after=4)
+        notes.append((s, suggested, added))
+    text(slide, MARGIN, BOTTOM - 0.45, 7.8, 0.45,
+         [R("Gợi ý, không áp đặt: người dùng chọn, bỏ hoặc thêm mục tiêu", italic=True, color=MUTED)],
+         size=LABEL_PT, margin=0, after=0)
+    (s1, sug1, _), (s2, sug2, add2) = notes
     return [
-        f"Bảng quyết định có {len(CRITERIA)} tiêu chí, thuộc đủ ba loại thuộc tính của bài giảng.",
-        "C1, C2, C5, C7 là thuộc tính lợi ích; giá trị thị trường C4 và thời hạn hợp đồng C6 là thuộc tính giá, vì "
-        "hợp đồng càng ngắn thì bên mua càng dễ đàm phán; tuổi C3 là thuộc tính không đơn điệu, tốt nhất ở tuổi "
-        "lý tưởng.",
-        f"Nhóm dùng chuẩn hoá min–max vì C1 bằng 0 ở {n_zero} cầu thủ và C5 có giá trị âm, nên các cách x chia x sao "
-        "hay một chia x của bài giảng không dùng được.",
-        f"Tuổi dùng hàm Gauss theo ví dụ trang 83, và C5 được chặn trong khoảng {lo:.0f} đến {hi:.0f} để một "
-        "ngoại lai không ép mọi giá trị khác về gần 0.",
+        f"Để người dùng không phải bắt đầu từ trang trắng, cơ sở tri thức có {len(SUGGESTION_RULES)} luật gợi ý mục "
+        "tiêu, đọc từ đội hình hiện có của CLB và ngân sách.",
+        f"{s1['club']} có hàng công {s1['squad']['mean_age']:.1f} tuổi trung bình và {s1['squad']['expiring']} người "
+        f"sắp hết hợp đồng, nên hệ gợi ý {' và '.join(sug1)}.",
+        f"{s2['club']} có hàng công trẻ, tuổi trung bình {s2['squad']['mean_age']:.1f}, nên hệ gợi ý "
+        f"{' và '.join(sug2)}; người dùng chọn thêm {', '.join(add2)}, đây là quyết định của con người và hệ thống "
+        "tôn trọng.",
     ]
 
 
-def s08_filter(deck: Deck, ctx: dict, f: dict) -> list[str]:
-    slide = deck.new("Luật lọc và kiểm tra trội")
-    e = ctx["extra"]
-    funnel = e["s1_funnel"]
-    n_all, n1 = ctx["data"]["n_players"], ctx["s1"]["n_candidates"]
-    labels = ["Toàn bộ dữ liệu"] + [r["rule"] for r in funnel]
-    values = [n_all] + [r["left"] for r in funnel]
-    cd = CategoryChartData()
-    # Danh mục đầu tiên nằm dưới cùng trong biểu đồ thanh ngang, nên đảo thứ tự để phễu đọc từ trên xuống.
-    cd.categories = labels[::-1]
-    cd.add_series("Còn lại", values[::-1])
-    frame = slide.shapes.add_chart(XL_CHART_TYPE.BAR_CLUSTERED, Inches(MARGIN), Inches(TOP), Inches(7.1),
-                                   Inches(BOTTOM - TOP), cd)
-    chart = frame.chart
-    _style_chart(chart, "Kịch bản 1: số cầu thủ còn lại sau mỗi luật")
-    plot = chart.plots[0]
-    plot.gap_width, plot.vary_by_categories = 40, False
-    plot.series[0].format.fill.solid()
-    plot.series[0].format.fill.fore_color.rgb = rgb(NAVY)
-    plot.has_data_labels = True
-    plot.data_labels.font.size, plot.data_labels.font.bold = Pt(CHART_PT), True
-    plot.data_labels.position = XL_LABEL_POSITION.OUTSIDE_END
-    chart.value_axis.visible = False
-    chart.value_axis.has_major_gridlines = False
-    chart.value_axis.maximum_scale = n_all * 1.18
-    _quiet_axis(chart.category_axis, gridlines=False)
+def s09_constraints(deck: Deck, ctx: dict, f: dict) -> list[str]:
+    slide = deck.new("Ràng buộc và tiêu chí")
+    s1 = f["demo"]["scenarios"]["s1"]
+    funnel = s1["funnel"]
+    n_all = ctx["data"]["n_players"]
+    labels = ["Toàn bộ dữ liệu"] + list(funnel["Ràng buộc"])
+    values = [n_all] + [int(v) for v in funnel["Còn lại"]]
+    colors = [MUTED] + [NAVY if t == "Hệ thống" else GREEN for t in funnel["Loại"]]
+    bar_chart(slide, MARGIN, TOP, 7.0, BOTTOM - TOP - 0.45, labels, values, colors,
+              title="Kịch bản 1: số cầu thủ còn lại sau mỗi ràng buộc", number_format="0", max_scale=n_all * 1.18)
+    legend = [[R("■ ", color=NAVY), R("Hệ thống, luôn bật    "), R("■ ", color=GREEN), R("Người dùng bật")]]
+    text(slide, MARGIN, BOTTOM - 0.4, 7.0, 0.4, legend, size=LABEL_PT, align=PP_ALIGN.CENTER, margin=0, after=0)
+    kb, removed = ctx["extra"]["kb"], s1["removed"]
+    budget_rule = next(c.label for c in CONSTRAINTS if not c.system and "ngân sách" in c.label)
+    text(slide, 7.95, TOP + 0.1, SLIDE_W - MARGIN - 7.95, BOTTOM - TOP - 0.1, [
+        f"{kb['n_system']} ràng buộc hệ thống: điều kiện để bài toán có nghĩa",
+        f"{kb['n_user']} ràng buộc người dùng (ngân sách, tuổi, giải): tắt mặc định",
+        "Điều chỉ là mong muốn → tiêu chí được chấm điểm (C5 độ trẻ, C7 giá)",
+        f"KB1 bật «{budget_rule}» (loại {removed[budget_rule]}); KB2 để ngân sách là tiêu chí C7",
+        f"Còn < {MIN_CANDIDATES} ứng viên: gợi ý nới ràng buộc người dùng",
+    ], size=SMALL_PT, bullets=True, after=12)
+    s2 = f["demo"]["scenarios"]["s2"]
+    return [
+        "Phần người dùng nhập giờ được tách rõ thành ràng buộc và tiêu chí.",
+        f"{kb['n_system']} ràng buộc hệ thống luôn bật vì là điều kiện để bài toán có nghĩa: có giá trị thị trường, "
+        "đúng vị trí cần tìm, không phải cầu thủ của chính CLB và đủ số phút để chỉ số mỗi 90 phút đáng tin.",
+        f"{kb['n_user']} ràng buộc người dùng tắt mặc định. Điều gì chỉ là mong muốn thì để hệ chấm điểm: muốn trẻ "
+        "thì chọn mục tiêu đầu tư dài hạn, muốn rẻ thì có tiêu chí giá so với ngân sách.",
+        f"Kịch bản 1 bật ràng buộc ngân sách nên loại thêm {removed[budget_rule]} người, còn {s1['n']}; kịch bản 2 "
+        f"không bật, ngân sách chỉ là tiêu chí, nên còn {s2['n']} ứng viên.",
+        f"Nếu ràng buộc người dùng làm còn dưới {MIN_CANDIDATES} ứng viên, hệ thống gợi ý nới ràng buộc giúp có lại "
+        "nhiều ứng viên nhất, và không bao giờ đề nghị nới ràng buộc hệ thống.",
+    ]
+
+
+def s10_values(deck: Deck, ctx: dict, f: dict) -> list[str]:
+    slide = deck.new("Hàm giá trị: đưa mọi tiêu chí về [0, 1]")
+    codes = {k: [c.code for c in CRITERIA if c.kind == k] for k in ("benefit", "cost", "target", "budget", "match")}
+    mm = sorted(codes["benefit"] + codes["cost"], key=lambda c: int(c[1:]))
+    cards = [
+        ("Lợi ích / chi phí (min–max)", ["r = (x − min) / (max − min)", "r = (max − x) / (max − min)",
+                                         R(f"{', '.join(mm)}", color=MUTED)]),
+        ("Gần giá trị mong muốn", ["r = exp(−z²/2), z = (x − x⁰) / σ",
+                                   R(f"{', '.join(codes['target'])} chiều cao, σ = độ lệch chuẩn mẫu", color=MUTED)]),
+        ("Theo ngân sách (tuyệt đối)", ["ρ = giá / ngân sách", "ρ ≤ 1: r = 1 − ρ/2", "ρ > 1: r = max(0, 1.5 − ρ)",
+                                        R(f"{', '.join(codes['budget'])}: không phụ thuộc ứng viên khác",
+                                          color=MUTED)]),
+        ("Khớp yêu cầu", ["r = 1 nếu khớp, 0 nếu không",
+                          R(f"{', '.join(codes['match'])}: vị trí chi tiết, chân thuận", color=MUTED)]),
+    ]
+    lw, gx, gy = 7.6, 0.25, 0.25
+    cw, ch = (lw - gx) / 2, (BOTTOM - TOP - gy) / 2
+    for i, (head, body) in enumerate(cards):
+        x, y = MARGIN + (i % 2) * (cw + gx), TOP + (i // 2) * (ch + gy)
+        card(slide, x, y, cw, ch, GREEN_TINT if i == 2 else NAVY_TINT)
+        text(slide, x + 0.2, y + 0.12, cw - 0.4, ch - 0.2, [R(head, bold=True, color=GREEN if i == 2 else NAVY)] + body,
+             size=LABEL_PT, margin=0, after=6)
+    rho = [0, 0.5, 1, 1.25, 1.5, 2]
+    v = [float(x) for x in budget_value(np.array(rho))]
+    assert v[2] == 0.5 and v[4] == 0, "Thẻ C7 ghi r = 0.5 tại ngân sách và 0 khi vượt 50%"
+    cd = XyChartData()
+    series = cd.add_series("r")
+    for px, py in zip(rho, v):
+        series.add_data_point(px, py)
+    x0 = MARGIN + lw + 0.3
+    chart = slide.shapes.add_chart(XL_CHART_TYPE.XY_SCATTER_LINES, Inches(x0), Inches(TOP),
+                                   Inches(SLIDE_W - MARGIN - x0), Inches(3.9), cd).chart
+    _style_chart(chart, "Điểm C7 theo tỉ lệ giá / ngân sách")
+    s = chart.plots[0].series[0]
+    s.smooth = False
+    s.format.line.color.rgb, s.format.line.width = rgb(GREEN), Pt(3.5)
+    s.marker.style, s.marker.size = XL_MARKER_STYLE.CIRCLE, 8
+    s.marker.format.fill.solid()
+    s.marker.format.fill.fore_color.rgb = rgb(GREEN)
+    s.marker.format.line.color.rgb = rgb(GREEN)
+    xa, ya = chart.category_axis, chart.value_axis
+    _quiet_axis(xa, gridlines=False)
+    xa.minimum_scale, xa.maximum_scale, xa.major_unit = 0, 2, 0.5
+    xa.tick_labels.number_format, xa.tick_labels.number_format_is_linked = "0.0", False
+    _axis_title(xa, "ρ = giá / ngân sách")
+    _quiet_axis(ya, gridlines=True)
+    ya.minimum_scale, ya.maximum_scale, ya.major_unit = 0, 1, 0.25
+    ya.tick_labels.number_format, ya.tick_labels.number_format_is_linked = "0.00", False
     chart.has_legend = False
-
-    removed = f["s1_removed"]
-    nd = e["s1_nondominated"]
-    text(slide, 8.0, TOP + 0.1, SLIDE_W - MARGIN - 8.0, BOTTOM - TOP - 0.1, [
-        f"Hội: {e['kb']['n_filter']} luật là ràng buộc cứng, phải thoả tất cả",
-        "Loại bỏ dần: áp dụng tuần tự, phễu chỉ ra luật chặt nhất",
-        f"Kịch bản 1: luật Vị trí loại {removed['Vị trí']}, Số phút thi đấu loại {removed['Số phút thi đấu']}",
-        f"Dưới {e['pipeline']['min_candidates']} ứng viên: gợi ý nới luật giúp có lại nhiều ứng viên nhất, không lỗi",
-        f"Trội (Pareto) trên ma trận chuẩn hoá: {nd}/{n1} không bị trội → chỉ để tham khảo",
-    ], size=BODY_PT, bullets=True, after=12)
+    text(slide, x0, TOP + 4.05, SLIDE_W - MARGIN - x0, BOTTOM - TOP - 4.05, [
+        "Vượt ngân sách vẫn được xét, điểm giảm nhanh và bằng 0 khi vượt 50%",
+    ], size=LABEL_PT, margin=0, after=0)
     return [
-        f"Giai đoạn phân tích bắt đầu bằng {e['kb']['n_filter']} luật lọc theo phương pháp Hội, vì mọi điều kiện "
-        "đều là ràng buộc cứng.",
-        f"Hệ thống áp dụng các luật tuần tự theo kiểu Loại bỏ dần nên ghi được phễu lọc: ở kịch bản 1, {n_all} cầu "
-        f"thủ còn {n1} ứng viên; luật Vị trí loại nhiều nhất, {removed['Vị trí']} người, rồi luật Số phút thi đấu "
-        f"loại {removed['Số phút thi đấu']}.",
-        f"Nếu còn dưới {e['pipeline']['min_candidates']} ứng viên, hệ thống không báo lỗi mà thử bỏ riêng từng luật "
-        "nới được và gợi ý luật giúp có lại nhiều ứng viên nhất; luật Vị trí không bao giờ được gợi ý vì đó là chính "
-        "nhu cầu của CLB.",
-        f"Kiểm tra trội làm trên ma trận chuẩn hoá; vì có tới {nd} trên {n1} ứng viên không bị trội, nhóm chỉ dùng "
-        "nó để tham khảo. Tiếp theo, bạn thứ hai trình bày phần mô hình.",
+        "Mỗi tiêu chí được đưa về thang từ 0 đến 1 bằng một hàm giá trị phù hợp với ý nghĩa của nó.",
+        "Tiêu chí lợi ích và chi phí dùng min–max như bài giảng; chiều cao dùng hàm Gauss quanh chiều cao mong muốn "
+        "theo ví dụ trang 83.",
+        "Riêng giá so với ngân sách dùng hàm tuyệt đối: dưới ngân sách điểm từ 1 giảm về 0.5, vượt ngân sách điểm "
+        "giảm nhanh và bằng 0 khi vượt 50 phần trăm. Như vậy ngân sách là tiêu chí chứ không phải bộ lọc, và điểm "
+        "không phụ thuộc ai khác có trong danh sách.",
+        "Hai tiêu chí khớp yêu cầu, vị trí chi tiết và chân thuận, nhận 1 nếu khớp và 0 nếu không. Tiếp theo, bạn "
+        "thứ hai trình bày cách lấy trọng số.",
     ]
 
 
-def s09_ahp(deck: Deck, ctx: dict, f: dict) -> list[str]:
-    slide = deck.new("AHP: trọng số tiêu chí")
-    ad = ctx["extra"]["ahp_defaults"]
-    cd = CategoryChartData()
-    cd.categories = [c.code for c in CRITERIA]
-    for pos, label in POSITIONS.items():
-        cd.add_series(label, [round(v, 4) for v in ad["weights"][pos]])
-    frame = slide.shapes.add_chart(XL_CHART_TYPE.COLUMN_CLUSTERED, Inches(MARGIN), Inches(TOP), Inches(6.8),
-                                   Inches(BOTTOM - TOP), cd)
-    chart = frame.chart
-    _style_chart(chart, "Trọng số mặc định theo vị trí")
-    plot = chart.plots[0]
-    plot.gap_width, plot.overlap = 60, 0
-    for series, pos in zip(plot.series, POSITIONS):
-        series.format.fill.solid()
-        series.format.fill.fore_color.rgb = rgb(POS_COLOR[pos])
-    va = chart.value_axis
-    _quiet_axis(va, gridlines=True)
-    va.tick_labels.number_format, va.tick_labels.number_format_is_linked = "0.00", False
-    va.minimum_scale = 0
-    _quiet_axis(chart.category_axis, gridlines=False)
-    chart.category_axis.tick_labels.font.bold = True
-    chart.has_legend = True
-    chart.legend.position, chart.legend.include_in_layout = XL_LEGEND_POSITION.BOTTOM, False
-    chart.legend.font.size = Pt(CHART_PT)
-
-    cr_max = ad["max_cr"]
+def s11_ahp(deck: Deck, ctx: dict, f: dict) -> list[str]:
+    slide = deck.new("AHP hai tầng: trọng số do người dùng quyết định")
     thr = ctx["extra"]["pipeline"]["cr_threshold"]
-    w_def = dict(zip([c.code for c in CRITERIA], ad["weights"]["Defender"]))
-    text(slide, 7.7, TOP + 0.1, SLIDE_W - MARGIN - 7.7, BOTTOM - TOP - 0.1, [
-        f"Thang Saaty 1–9: {ad['n_pairs']} so sánh cặp cho {len(CRITERIA)} tiêu chí",
-        "Trọng số: vectơ riêng ứng với λmax",
-        "CI = (λmax − n) / (n − 1)",
-        f"CR = CI / RI; nhất quán khi CR < {f2(thr)}",
-        f"CR ≥ {f2(thr)}: cảnh báo đỏ nhưng vẫn xếp hạng",
-        f"Ma trận mặc định theo vị trí: CR lớn nhất {fmt(cr_max)}",
-    ], size=BODY_PT, bullets=True, after=12)
+    tree = ctx["extra"]["tree"]
+    lw = 6.1
+    text(slide, MARGIN, TOP + 0.05, lw, 3.75, [
+        [R("Tầng 1: ", bold=True), R("so sánh cặp các mục tiêu → W(m)")],
+        [R("Tầng 2: ", bold=True), R("so sánh tiêu chí trong từng mục tiêu → w(c | m)")],
+        [R("Toàn cục: ", bold=True), R("w(c) = W(m) · w(c | m)")],
+        f"Mọi cặp bắt đầu ở 1; CR cho từng ma trận, ngưỡng {f2(thr)}",
+        f"Ít so sánh hơn: KB2 cần {tree['s2']['tree']} so sánh theo cây, {tree['s2']['flat']} nếu phẳng",
+    ], size=SMALL_PT, bullets=True, after=10)
+    s1 = f["demo"]["scenarios"]["s1"]["run"].hierarchy
+    labels = [c.name for c in s1.criteria]
+    colors = [GOAL_COLOR[c.goal] for c in s1.criteria]
+    x0 = MARGIN + lw + 0.3
+    bar_chart(slide, x0, TOP - 0.1, SLIDE_W - MARGIN - x0, 3.6, labels, [float(w) for w in s1.weights], colors,
+              title="Kịch bản 1: trọng số toàn cục", max_scale=float(max(s1.weights)) * 1.3)
+    legend = []
+    for g, w in s1.goal_weights.items():
+        legend += [R("■ ", color=GOAL_COLOR[g]), R(f"{GOAL_NAME[g]} W = {f3(w)}   ")]
+    text(slide, x0, TOP + 3.55, SLIDE_W - MARGIN - x0, 0.4, [legend], size=CHART_PT, align=PP_ALIGN.CENTER, margin=0,
+         after=0)
+    inc = ctx["extra"]["incons"]
+    step = inc["steps"][0]
+    assert len(inc["steps"]) == 1
+    y = TOP + 4.1
+    card(slide, MARGIN, y, CONTENT_W, BOTTOM - y, GREEN_TINT)
+    text(slide, MARGIN + 0.25, y + 0.1, CONTENT_W - 0.5, BOTTOM - y - 0.15, [
+        R("Chỉ ra cặp mâu thuẫn, không chỉ cảnh báo", bold=True, color=GREEN),
+        f"Ví dụ {len(inc['names'])} mục tiêu, nhập nhầm «{step['a']}» so với «{step['b']}» = {step['old']}: "
+        f"CR = {f3(inc['cr'])} → hệ chỉ ra đúng cặp này, đề xuất {step['new']} → CR = {f3(step['cr'])}",
+    ], size=SMALL_PT, margin=0, after=4)
+    gw = {GOAL_NAME[g]: w for g, w in s1.goal_weights.items()}
     return [
-        f"Trọng số của {len(CRITERIA)} tiêu chí được lấy bằng AHP: người dùng so sánh từng cặp tiêu chí theo thang "
-        f"Saaty từ 1 đến 9, tổng cộng {ad['n_pairs']} so sánh.",
-        "Trọng số là vectơ riêng ứng với giá trị riêng lớn nhất; độ nhất quán đo bằng CR bằng CI chia RI.",
-        f"Nếu CR từ {f2(thr)} trở lên, giao diện cảnh báo đỏ nhưng vẫn xếp hạng để người dùng tham khảo.",
-        "Để không phải nhập từ đầu, cơ sở tri thức có ma trận mặc định cho từng vị trí: tiền đạo nặng nhất ở C1, "
-        f"hậu vệ nặng nhất ở C2, còn C1 của hậu vệ chỉ {fmt(w_def['C1'])} vì dữ liệu không có chỉ số phòng ngự; "
-        f"CR lớn nhất chỉ {fmt(cr_max)}.",
+        "Trọng số lấy bằng AHP theo đúng cây vừa dựng, ở hai tầng.",
+        "Tầng 1, người dùng so sánh cặp các mục tiêu đã chọn; tầng 2, so sánh các tiêu chí trong từng mục tiêu. "
+        "Trọng số toàn cục của một tiêu chí là tích trọng số mục tiêu và trọng số của nó trong mục tiêu.",
+        "Mọi so sánh bắt đầu ở mức ngang nhau, nên nếu người dùng không nói gì thì các mục tiêu nặng như nhau: "
+        "không có trọng số nào do nhóm đặt sẵn.",
+        f"Ở kịch bản 1, người dùng coi đầu tư dài hạn quan trọng gấp đôi hiệu quả ngay, nên hai mục tiêu nặng "
+        f"{f3(gw['Hiệu quả ngay'])} và {f3(gw['Đầu tư dài hạn'])}, như biểu đồ.",
+        f"Cây còn giảm số so sánh: kịch bản 2 cần {tree['s2']['tree']} thay vì {tree['s2']['flat']}. Khi CR vượt "
+        f"{f2(thr)}, hệ thống chỉ ra cặp lệch nhất và giá trị nên đặt: trong ví dụ, sửa đúng một cặp là CR về "
+        f"{f3(step['cr'])}.",
     ]
 
 
-def s10_topsis(deck: Deck, ctx: dict, f: dict) -> list[str]:
-    slide = deck.new("TOPSIS: xếp hạng ứng viên")
-    steps = [("Chuẩn hoá", "r ∈ [0, 1]"), ("Trọng số", "v = r · w"), ("A* và A⁻", "max, min theo cột"),
+def s12_topsis(deck: Deck, ctx: dict, f: dict) -> list[str]:
+    slide = deck.new("TOPSIS, SAW và lời giải thích")
+    steps = [("Hàm giá trị", "r ∈ [0, 1]"), ("Trọng số", "v = r · w"), ("A* và A⁻", "max, min theo cột"),
              ("Khoảng cách", "S*, S⁻ (Euclid)"), ("Độ tương tự", "C* = S⁻ / (S*\u00a0+\u00a0S⁻)")]
-    w, gap, h = (CONTENT_W - 4 * 0.2) / 5, 0.2, 2.25
+    w, gap, h = (CONTENT_W - 4 * 0.2) / 5, 0.2, 1.95
     for i, (head, formula) in enumerate(steps):
         x = MARGIN + i * (w + gap)
         card(slide, x, TOP + 0.05, w, h, NAVY_TINT)
-        circle_number(slide, x + 0.2, TOP + 0.22, 0.55, str(i + 1), fill=NAVY)
-        text(slide, x + 0.2, TOP + 0.9, w - 0.3, h - 0.95, [R(head, bold=True, color=NAVY), formula], size=BODY_PT,
+        circle_number(slide, x + 0.2, TOP + 0.2, 0.55, str(i + 1), fill=NAVY)
+        text(slide, x + 0.2, TOP + 0.85, w - 0.3, h - 0.9, [R(head, bold=True, color=NAVY), formula], size=SMALL_PT,
              margin=0, after=4)
-    worked, extra = ctx["worked"], ctx["extra"]["worked"]
-    i1 = int(np.argmin(extra["rank"]))
-    i_saw = int(np.argmin(extra["saw_rank"]))
-    names = worked["names"]
-    # Mục 3.7 của báo cáo dùng chính ví dụ này để minh hoạ SAW bù trừ; slide chỉ nêu khi hai phương pháp khác người đứng đầu.
-    saw_line = (f"Ví dụ 5 cầu thủ: SAW xếp {names[i_saw]} đầu (d = {fmt(extra['saw'][i_saw])} > "
-                f"{fmt(extra['saw'][i1])})" if i_saw != i1 else "Ví dụ 5 cầu thủ: SAW cùng người đứng đầu với TOPSIS")
     y = TOP + h + 0.3
     hh = BOTTOM - y
     lw = 5.9
     card(slide, MARGIN, y, lw, hh, GREEN_TINT)
     text(slide, MARGIN + 0.25, y + 0.15, lw - 0.5, hh - 0.25, [
-        R("SAW để đối chiếu: d = Σ wⱼ · rⱼ", bold=True, color=GREEN),
-        "SAW bù trừ tuyến tính; TOPSIS phạt nặng thiếu hụt dồn vào một tiêu chí",
-        saw_line,
-    ], size=BODY_PT, margin=0, after=8)
+        R("Giải thích theo mục tiêu", bold=True, color=GREEN),
+        "Điểm mục tiêu s(m) = Σ w(c | m) · r(c)",
+        "“Vì sao #k”: điểm đến từ mục tiêu nào, mạnh yếu ở đâu, so với đội hiện có",
+        "SAW d = Σ w · r để đối chiếu",
+    ], size=LABEL_PT, margin=0, after=8)
+    worked, extra = ctx["worked"], ctx["extra"]["worked"]
+    s2 = ctx["s2"]
+    first_full = s2["explanations"][0]["name"]
+    first_ex = worked["order"][0]
+    assert first_ex != first_full and not worked["same_order"]
+    levels = sorted({float(row[extra["j"]["C8"]]) for row in worked["raw_X"]})
+    c8_ex = " và ".join(short(v) for v in levels)
+    c8_pool = f"{short(extra['c8_min'])} đến {short(extra['c8_max'])}"
     rx, rw = MARGIN + lw + 0.3, CONTENT_W - lw - 0.3
-    # C* của ví dụ khác C* trên slide 12 và trong demo vì min–max phụ thuộc tập ứng viên; nêu cả hai số để người
-    # xem không tưởng là lệch.
-    full = ctx["extra"]["ch5"]["s1"]["top"][0]
-    assert full["name"] == names[i1], "Người đứng đầu ví dụ khác người đứng đầu kịch bản 1"
-    card(slide, rx, y, rw, hh, GREEN_TINT)
+    card(slide, rx, y, rw, hh, NAVY_TINT)
     text(slide, rx + 0.25, y + 0.15, rw - 0.5, hh - 0.25, [
-        R("Tính tay: top-5 kịch bản 1", bold=True, color=GREEN),
-        f"Chuẩn hoá lại trên 5 cầu thủ: {names[i1]} có C* = {fmt(extra['C'][i1])}, hạng 1, khớp chương trình tới 4 "
-        "chữ số",
-        f"Trên cả {ctx['s1']['n_candidates']} ứng viên: C* = {fmt(full['c'])} (slide 12)",
-    ], size=BODY_PT, margin=0, after=8)
+        R("Tính tay top-5 kịch bản 2", bold=True, color=NAVY),
+        f"Chuẩn hoá trên 5 người: {first_ex} đứng đầu vì C8 chỉ có {c8_ex} năm",
+        f"Trên {s2['n_candidates']} ứng viên (C8 từ {c8_pool} năm): {first_full} đứng đầu",
+        R("→ luôn chuẩn hoá trên toàn bộ tập; C7 dùng hàm tuyệt đối", bold=True),
+    ], size=LABEL_PT, margin=0, after=8)
     return [
-        "Xếp hạng chính dùng TOPSIS theo đúng năm bước ở trang 92 của bài giảng.",
-        "Sau chuẩn hoá và nhân trọng số, hệ thống lấy phương án lý tưởng A sao và phương án tồi nhất A trừ, tính "
-        "khoảng cách Euclid tới hai phương án đó, rồi xếp hạng giảm dần theo độ tương tự C sao.",
-        "SAW được tính trên cùng ma trận và trọng số để đối chiếu; khác biệt là SAW bù trừ tuyến tính, còn TOPSIS "
-        "phạt nặng một thiếu hụt dồn vào một tiêu chí.",
-        f"Báo cáo có ví dụ tính tay với 5 cầu thủ, chuẩn hoá lại chỉ trên 5 người này: {names[i1]} có C sao bằng "
-        f"{fmt(extra['C'][i1])}, đứng đầu, khớp với chương trình khi chạy trên cùng 5 người.",
-        f"Trên cả {ctx['s1']['n_candidates']} ứng viên, C sao của {names[i1]} là {fmt(full['c'])} như ở slide 12, "
-        "vì chuẩn hoá min–max phụ thuộc tập ứng viên.",
+        "Xếp hạng chính dùng TOPSIS theo năm bước ở trang 92 của bài giảng, trên ma trận giá trị vừa tính.",
+        "Để giải thích, hệ tính điểm của từng mục tiêu bằng trọng số trong mục tiêu nhân giá trị tiêu chí; từ đó "
+        "biết điểm của mỗi cầu thủ đến từ mục tiêu nào. SAW được tính trên cùng dữ liệu để đối chiếu.",
+        f"Báo cáo có ví dụ tính tay với top-5 kịch bản 2. Khi chuẩn hoá chỉ trên năm người, {first_ex} đứng đầu vì "
+        f"số năm hợp đồng chỉ có hai mức {c8_ex} năm, min–max kéo giãn chênh lệch một năm "
+        "thành cả thang điểm.",
+        f"Trên toàn bộ {s2['n_candidates']} ứng viên, {first_full} đứng đầu. Bài học: thứ hạng phải lấy từ chuẩn hoá "
+        "trên toàn bộ tập, và đó cũng là lý do ngân sách dùng hàm giá trị tuyệt đối.",
     ]
 
 
-def s11_demo(deck: Deck, ctx: dict, f: dict) -> list[str]:
-    default, tabs = f["demo"]["default"], f["demo"]["tabs"]
-    slide = deck.new(f"Demo: giao diện {len(tabs)} tab",
-                     kicker=f"Ảnh chụp: nhu cầu mặc định ({POSITIONS[default.position].lower()}, "
-                            f"≤ {short(default.max_budget_m)} tr €)")
-    shots = [("loc", f"Thanh bên + tab {tabs[0]}"), ("ahp", f"Tab {tabs[1]}"),
-             ("xephang", f"Tab {tabs[2]}"), ("donhay", f"Tab {tabs[4]}")]
-    cw, gx = (CONTENT_W - 0.3) / 2, 0.3
-    # Ảnh bị giới hạn bởi chiều cao, nên lưới dùng trọn từ dưới thanh tiêu đề tới sát chân trang.
-    top, bottom, label_h, gy = TITLE_H + 0.1, 6.85, 0.34, 0.1
-    ch = (bottom - top - gy) / 2
-    for i, (key, label) in enumerate(shots):
-        x, y = MARGIN + (i % 2) * (cw + gx), top + (i // 2) * (ch + gy)
-        text(slide, x, y, cw, label_h, [R(label, bold=True, color=NAVY)], size=LABEL_PT, margin=0, after=0,
-             align=PP_ALIGN.CENTER)
-        picture(slide, BUILD / ctx["screens"][key], x, y + label_h, cw, ch - label_h, border=True)
+def s13_demo(deck: Deck, ctx: dict, f: dict) -> list[str]:
+    tabs = f["demo"]["tabs"]
+    slide = deck.new(f"Demo: giao diện {len(tabs)} tab", kicker=f"Ảnh chụp: {SCENARIOS['s1'].title}")
+    # Tab ③ cao gấp đôi tab ② nên cột của nó hẹp hơn; hai ảnh cùng chiều cao tối đa dưới thanh tiêu đề.
+    top, bottom, label_h, gx = TITLE_H + 0.1, 6.85, 0.36, 0.3
+    w2 = 7.0
+    for key, tab, x, w in [("muctieu", 1, MARGIN, w2), ("xephang", 2, MARGIN + w2 + gx, CONTENT_W - w2 - gx)]:
+        text(slide, x, top, w, label_h, [R(f"Tab {tabs[tab]}", bold=True, color=NAVY)], size=LABEL_PT, margin=0,
+             after=0, align=PP_ALIGN.CENTER)
+        picture(slide, BUILD / ctx["screens"][key], x, top + label_h, w, bottom - top - label_h, border=True,
+                valign="top")
     return [
         DEMO_NOTE,
         "Bây giờ em chuyển sang demo trực tiếp trên ứng dụng Streamlit đang chạy sẵn.",
-        f"Giao diện gồm thanh bên để nhập nhu cầu và {len(tabs)} tab đi theo ba giai đoạn ra quyết định.",
-        "Em chạy kịch bản 1 qua lần lượt các tab, sau đó đổi sang kịch bản 2 và minh hoạ cảnh báo khi ma trận AHP "
-        "không nhất quán.",
-        "Nếu laptop gặp sự cố, nhóm dùng các ảnh chụp trên slide này và các hình trong báo cáo.",
+        f"Giao diện có {len(tabs)} tab đi theo ba giai đoạn ra quyết định; em chạy kịch bản 1 của Valencia qua các "
+        "tab, lưu lại, rồi nạp kịch bản 2 của Chelsea và đặt hai kết quả cạnh nhau.",
+        "Nếu laptop gặp sự cố, nhóm dùng các ảnh chụp trên slide này và các hình 4.2–4.7 trong báo cáo.",
     ]
 
 
 def _scenario_slide(deck: Deck, ctx: dict, f: dict, key: str, cards: list[list]) -> None:
-    description, req = SCENARIOS[key]
-    s = f["demo"]["scenarios"][key]
-    slide = deck.new(f"Kịch bản {key[-1]} và kết quả")
-    pos = POSITIONS[req.position].lower()
-    where = f"{', '.join(req.sub_positions)}, " if req.sub_positions else ""
-    text(slide, MARGIN, TOP - 0.05, CONTENT_W, 0.85, [
-        [R(description, bold=True, color=GREEN)],
-        [R(f"{where}tuổi {req.age_min:.0f}–{req.age_max:.0f} (lý tưởng {req.ideal_age:.0f}), "
-           f"≥ {req.min_minutes} phút, trọng số {pos} → ", color=MUTED),
-         R(f"{s['n']} ứng viên", bold=True, color=MUTED)],
-    ], size=BODY_PT, margin=0, after=2)
-    rows = [["Hạng", "Cầu thủ", "CLB", "Giá (tr €)", "C*", "Hạng SAW"]]
-    rows += [[r["rank"], r["name"], r["club"], short(r["price_m"]), fmt(r["c"]), r["saw_rank"]]
-             for r in _top_rows(s["ranked"], 5)]
-    widths = [1.05, 3.3, 3.35, 1.55, 1.25, 1.62]
+    s = ctx[key]
+    d = f["demo"]["scenarios"][key]
+    slide = deck.new(f"Kịch bản {key[-1]}: {s['club']}")
+    goals = ", ".join(f"{g} ({f2(w)})" for g, w in ctx["extra"]["ch5"][key]["goal_weights"].items())
+    budget = "bật «Không vượt ngân sách»" if s["cap_budget"] else "ngân sách là tiêu chí C7"
+    text(slide, MARGIN, TOP - 0.1, CONTENT_W, 0.9, [
+        [R(s["description"], bold=True, color=GREEN)],
+        [R(f"Mục tiêu: {goals} · {budget} → ", color=MUTED), R(f"{d['n']} ứng viên", bold=True, color=MUTED)],
+    ], size=LABEL_PT, margin=0, after=4)
+    rows = [["Hạng", "Cầu thủ", "CLB", "Tuổi", "Giá (tr €)", "C*", "Đóng góp chính"]]
+    rows += [[r["rank"], r["name"], r["club"], f"{r['age']:.0f}", short(r["price_m"]), f3(r["c"]), r["top_goal"]]
+             for r in d["top"]]
     C, L = PP_ALIGN.CENTER, PP_ALIGN.LEFT
-    table(slide, MARGIN, TOP + 0.95, widths, rows, row_h=0.45, align=[C, L, L, C, C, C], highlight=1)
-    y = TOP + 0.95 + 6 * 0.45 + 0.3
+    table(slide, MARGIN, TOP + 0.85, [0.95, 2.85, 2.85, 0.95, 1.45, 1.05, 2.03], rows, row_h=0.42, size=SMALL_PT,
+          align=[C, L, L, C, C, C, L], highlight=1)
+    y = TOP + 0.85 + 6 * 0.42 + 0.25
     w = (CONTENT_W - 0.3) / 2
     for i, paras in enumerate(cards):
         x = MARGIN + i * (w + 0.3)
-        card(slide, x, y, w, BOTTOM - y, NAVY_TINT)
-        text(slide, x + 0.2, y + 0.1, w - 0.4, BOTTOM - y - 0.15, paras, size=BODY_PT, margin=0, after=3)
+        card(slide, x, y, w, BOTTOM - y, NAVY_TINT if i == 0 else GREEN_TINT)
+        text(slide, x + 0.2, y + 0.1, w - 0.4, BOTTOM - y - 0.15, paras, size=LABEL_PT, margin=0, after=3)
 
 
-def s12_scenario1(deck: Deck, ctx: dict, f: dict) -> list[str]:
+def s14_scenario1(deck: Deck, ctx: dict, f: dict) -> list[str]:
     s1, ch = ctx["s1"], ctx["extra"]["ch5"]["s1"]
-    top = ch["top"]
-    e1, e3 = s1["explanations"][0], s1["explanations"][2]
-    c1_r = top[0]["r"][0]
-    # Thẻ thứ hai viết "#3 nhiều điểm mạnh nhất … ít được ra sân", như mục 5.1 của báo cáo.
+    e1 = s1["explanations"][0]
     warn = "Ít được ra sân ở CLB"
-    assert len(e3["strengths"]) == max(len(e["strengths"]) for e in s1["explanations"]) and warn in e3["notes"]
+    assert warn in e1["notes"] and e1["weaknesses"]
+    sens = s1["sensitivity"]
     _scenario_slide(deck, ctx, f, "s1", [
         [R(f"Vì sao #1 — {e1['name']}", bold=True, color=NAVY),
-         f"Mạnh: {', '.join(e1['strengths']).lower()} (r = {f3(c1_r)}); yếu: {', '.join(e1['weaknesses']).lower()}"],
-        [R(f"#3 {e3['name']}: {len(e3['strengths'])} điểm mạnh", bold=True, color=NAVY),
-         f"nhưng {len(e3['notes'])} nhận xét cần lưu ý, như “{warn}”"],
+         f"Điểm đến từ {shares(e1['contributions'])}",
+         e1["squad"][0]],
+        [R("Cái giá của lựa chọn", bold=True, color=GREEN),
+         f"Yếu: {', '.join(e1['weaknesses']).lower()}; nhận xét “{warn}”",
+         f"Giữ hạng 1 khi W({sens['goal']}) ∈ [{f2(sens['a'])}; {f2(sens['b'])}] (slide {slide_no(s17_sensitivity)})"],
     ])
-    s = f["demo"]["scenarios"]["s1"]
+    counts = dict(ch["top_goal_counts"])
     return [
-        f"Kịch bản 1 là CLB tầm trung cần tiền đạo với ngân sách {short(s['req'].max_budget_m)} triệu euro, các điều "
-        "kiện khác để mặc định.",
-        f"Sau lọc còn {s1['n_candidates']} ứng viên; {top[0]['name']} của {top[0]['club']} đứng đầu với C sao bằng "
-        f"{fmt(top[0]['c'])}, nhờ đóng góp ghi bàn, tiêu chí nặng nhất, dù yếu ở kinh nghiệm quốc tế.",
-        f"{e3['name']} ở hạng 3 có nhiều điểm mạnh nhất, nhưng hệ thống nêu {len(e3['notes'])} nhận xét cần lưu ý "
-        "như ít được ra sân và mới bứt phá mùa này: lời giải thích cho thấy rủi ro mà điểm số không thể hiện.",
-        f"C sao của top-10 chỉ giảm từ {fmt(ch['c_first'])} xuống {fmt(ch['c_tenth'])}, nên thứ tự nhóm đầu cần đọc "
-        "cùng phân tích độ nhạy.",
+        f"Kịch bản 1 là {s1['club']}: hàng công nhiều tuổi, cần tiền đạo với ngân sách "
+        f"{short(s1['budget'])} triệu euro và không được vượt. Người dùng chọn hai mục tiêu được gợi ý và coi đầu tư "
+        "dài hạn quan trọng gấp đôi.",
+        f"Còn {s1['n_candidates']} ứng viên. {e1['name']}, {e1['age']:.0f} tuổi, đứng đầu với C sao "
+        f"{f3(e1['c'])}; cả {counts.get('Đầu tư dài hạn', 0)} người trong top-10 nhận phần điểm lớn nhất từ đầu tư "
+        f"dài hạn, tuổi trung vị {s1['median_age_top10']:.1f}.",
+        f"Lời giải thích nói theo mục tiêu của người dùng: điểm đến từ {shares(e1['contributions'])}; và so với đội: "
+        f"{ch['vs']['ga']:.2f} bàn thắng và kiến tạo mỗi 90 phút, hơn mức {ch['vs']['best_ga']:.2f} của tiền đạo tốt "
+        "nhất hiện tại.",
+        f"Hệ thống cũng nói rõ cái giá: yếu ở {', '.join(e1['weaknesses']).lower()}. Nếu CLB thấy rủi ro đó lớn, họ "
+        "tăng trọng số hiệu quả ngay; slide độ nhạy cho biết tăng tới đâu thì đề xuất đổi.",
     ]
 
 
-def s13_scenario2(deck: Deck, ctx: dict, f: dict) -> list[str]:
-    s2, ch = ctx["s2"], ctx["extra"]["ch5"]["s2"]
-    top = ch["top"][0]
-    removed = ch["removed"]
-    w_c1 = ch["weights"][0]
+def s15_scenario2(deck: Deck, ctx: dict, f: dict) -> list[str]:
+    s2 = ctx["s2"]
     e1 = s2["explanations"][0]
-    assert top["saw_rank"] == 1, "Slide 13 viết #1 đứng đầu cả SAW"
+    suggested = [g for g, _ in s2["suggestions"]]
+    added = [g for g in s2["goals"] if g not in suggested]
+    note = "Rủi ro giảm phong độ, giá trị bán lại thấp"
+    assert note in e1["notes"] and not e1["weaknesses"] and len(added) == 1
     _scenario_slide(deck, ctx, f, "s2", [
-        [R("Ràng buộc chặt nhất là tuổi", bold=True, color=NAVY),
-         f"Luật Độ tuổi loại {removed['Độ tuổi']}, luật Ngân sách chỉ loại {removed['Ngân sách']}"],
-        [R(f"#1 {top['name']}: đứng đầu cả SAW", bold=True, color=NAVY),
-         f"Yếu ở C1 nhưng C1 nhẹ nhất với hậu vệ (w = {fmt(w_c1)})"],
+        [R(f"Người dùng thêm «{added[0]}»", bold=True, color=NAVY),
+         "ngoài hai gợi ý: quyết định của con người, hệ tôn trọng",
+         "Ngân sách không bật thành ràng buộc, chỉ tác động qua C7"],
+        [R(f"Vì sao #1 — {e1['name']}", bold=True, color=GREEN),
+         f"Điểm đến từ {shares(e1['contributions'])}",
+         f"Không điểm yếu trong tiêu chí đã chọn; nhận xét “{note}”"],
     ])
-    s = f["demo"]["scenarios"]["s2"]
-    req = s["req"]
-    note = next(n for n in e1["notes"] if n.startswith("Mới bứt phá"))
     return [
-        f"Kịch bản 2 là CLB lớn cần trung vệ trẻ: Centre-Back, ngân sách {short(req.max_budget_m)} triệu euro, tuổi "
-        f"{req.age_min:.0f} đến {req.age_max:.0f}, tuổi lý tưởng {req.ideal_age:.0f}.",
-        f"Phễu lọc còn {s2['n_candidates']} ứng viên; luật Độ tuổi loại {removed['Độ tuổi']} người trong khi luật "
-        f"Ngân sách chỉ loại {removed['Ngân sách']}, tức thứ khan hiếm là trung vệ trẻ đã được đá chính.",
-        f"{top['name']} của {top['club']} đứng đầu theo cả TOPSIS lẫn SAW dù yếu ở đóng góp ghi bàn, vì với hậu vệ "
-        f"C1 là tiêu chí nhẹ nhất, chỉ {fmt(w_c1)}.",
-        f"Hệ thống vẫn nhắc rủi ro qua nhận xét: “{note}”.",
+        f"Kịch bản 2 là {s2['club']}: cùng cần tiền đạo, cùng {short(s2['budget'])} triệu euro, nhưng hàng công rất "
+        f"trẻ, tuổi trung bình {s2['squad']['mean_age']:.1f}.",
+        f"Hệ gợi ý {' và '.join(suggested)}; người dùng thêm {added[0]} vì muốn dành ngân sách cho vị trí khác. "
+        "Ngân sách không bật thành ràng buộc nên còn nhiều ứng viên hơn.",
+        f"Top-10 là các tiền đạo từng trải, tuổi trung vị {s2['median_age_top10']:.1f}, giá trung vị chỉ "
+        f"{short(s2['median_price_top10'])} triệu euro. {e1['name']} đứng đầu, điểm đến từ "
+        f"{shares(e1['contributions'])}.",
+        f"Anh ấy không có điểm yếu trong các tiêu chí đã chọn, nhưng nhận xét “{note}” nhắc người dùng rằng đầu tư "
+        "dài hạn không nằm trong mục tiêu của họ.",
+    ]
+
+
+def s16_compare(deck: Deck, ctx: dict, f: dict) -> list[str]:
+    slide = deck.new("Cùng nhu cầu, khác mục tiêu → khác danh sách")
+    lw = 7.4
+    picture(slide, BUILD / ctx["fig"]["compare"], MARGIN, TOP - 0.15, lw, 4.5, valign="top")
+    cmp, s1, s2 = ctx["cmp"], ctx["s1"], ctx["s2"]
+    text(slide, MARGIN, TOP + 4.5, lw, BOTTOM - TOP - 4.5, [
+        f"Cùng tiền đạo, cùng {short(s1['budget'])} tr €: khác biệt đến từ mục tiêu và so sánh cặp của người dùng",
+    ], size=SMALL_PT, margin=0, after=0)
+    stats = [
+        (f"{cmp['common_top10']}/10", "cầu thủ chung trong top-10"),
+        (f"#{cmp['s1_top1_in_s2']}", f"hạng của {s1['explanations'][0]['name']} (#1 KB1) trong KB2"),
+        (f"#{cmp['s2_top1_in_s1']}", f"hạng của {s2['explanations'][0]['name']} (#1 KB2) trong KB1"),
+        (f"{s1['median_age_top10']:.1f} / {s2['median_age_top10']:.1f}", "tuổi trung vị top-10 KB1 / KB2"),
+    ]
+    x = MARGIN + lw + 0.35
+    w = SLIDE_W - MARGIN - x
+    h, gap = 1.22, 0.16
+    for i, (value, label) in enumerate(stats):
+        y = TOP - 0.1 + i * (h + gap)
+        card(slide, x, y, w, h, GREEN_TINT if i == 0 else NAVY_TINT)
+        text(slide, x + 0.2, y + 0.05, w - 0.4, 0.62, [R(value, bold=True, color=GREEN)], size=32, margin=0, after=0)
+        text(slide, x + 0.2, y + 0.66, w - 0.4, 0.55, [label], size=LABEL_PT, margin=0, after=0)
+    return [
+        "Đây là phép thử trực tiếp cho góp ý giữa kỳ.",
+        f"Hai CLB có cùng nhu cầu bề ngoài: cùng tìm tiền đạo, cùng {short(s1['budget'])} triệu euro. Nếu tiêu chí "
+        "không phụ thuộc lựa chọn của người dùng, hai danh sách sẽ trùng nhau.",
+        f"Thực tế hai top-10 có {cmp['common_top10']} cầu thủ chung: người đứng đầu kịch bản 1 chỉ xếp thứ "
+        f"{cmp['s1_top1_in_s2']} ở kịch bản 2, và ngược lại thứ {cmp['s2_top1_in_s1']}.",
+        f"Biểu đồ cho thấy top-10 kịch bản 1 trẻ, tuổi trung vị {s1['median_age_top10']:.1f}, còn kịch bản 2 từng "
+        f"trải, {s2['median_age_top10']:.1f}; mọi khác biệt đó đến từ mục tiêu và so sánh cặp mà người dùng nhập.",
     ]
 
 
 def _until_cap(xs: list[float], ys: list[int], cap: int) -> list[tuple[float, float]]:
-    # Báo cáo cắt trục ở hạng `cap`; tự dừng đường tại điểm cắt thay vì trông vào cách từng phần mềm trình chiếu
-    # xử lý điểm nằm ngoài trục. Đường chỉ dừng ở lần rơi đầu tiên, nên build dừng nếu có cầu thủ quay lại top-`cap`.
-    assert ys[0] <= cap
-    pts = [(xs[0], float(ys[0]))]
-    for i in range(1, len(xs)):
-        if ys[i] > cap:
+    # Báo cáo cắt trục ở hạng `cap`; tự cắt đường tại điểm vượt trục thay vì trông vào cách từng phần mềm trình
+    # chiếu xử lý điểm nằm ngoài trục. Mỗi đoạn liền nằm trong trục là một danh sách điểm riêng.
+    runs, cur = [], []
+    for i, (x, y) in enumerate(zip(xs, ys)):
+        if y <= cap:
+            if not cur and i > 0:
+                x0, y0 = xs[i - 1], ys[i - 1]
+                cur.append((x0 + (x - x0) * (y0 - cap) / (y0 - y), float(cap)))
+            cur.append((x, float(y)))
+        elif cur:
             x0, y0 = xs[i - 1], ys[i - 1]
-            pts.append((x0 + (xs[i] - x0) * (cap - y0) / (ys[i] - y0), float(cap)))
-            assert all(y > cap for y in ys[i:]), "đường hạng quay lại top sau khi rơi khỏi trục"
-            break
-        pts.append((xs[i], float(ys[i])))
-    return pts
+            cur.append((x0 + (x - x0) * (cap - y0) / (y - y0), float(cap)))
+            runs.append(cur)
+            cur = []
+    if cur:
+        runs.append(cur)
+    return runs
 
 
-LEGEND_FROM = 0.3
-
-
-def _sensitivity_chart(slide, scenario: dict, sens: dict, x: float, y: float, w: float, h: float) -> None:
-    table = scenario["c4_table"]
-    current = scenario["c4_weight"]
-    top1_range = scenario["c4_stable"]
-    assert (round(top1_range[0], 2), round(top1_range[1], 2)) == (round(sens["a"], 2), round(sens["b"], 2)), \
-        "khoảng ổn định khác báo cáo"
+def _sensitivity_chart(slide, table: pd.DataFrame, current: float, goal: str, x, y, w, h) -> None:
     xs = [float(v) for v in table.index]
     cd = XyChartData()
-    clipped, ends = [], []
-    for name in table.columns:
-        pts = _until_cap(xs, [int(v) for v in table[name]], SENS_RANK_CAP)
-        ends.append(pts[-1][0])
-        series = cd.add_series(name)
-        for px, py in pts:
-            series.add_data_point(px, py)
-        clipped.append(len(pts) - 1 if pts[-1][1] == SENS_RANK_CAP and pts[-1][0] not in xs else None)
-    marker = cd.add_series(f"Trọng số hiện tại ({fmt(current)})")
+    owners = []
+    for k, name in enumerate(table.columns):
+        for run in _until_cap(xs, [int(v) for v in table[name]], SENS_RANK_CAP):
+            series = cd.add_series(name)
+            for px, py in run:
+                series.add_data_point(px, py)
+            owners.append(k)
+    marker = cd.add_series(f"Trọng số hiện tại ({f3(current)})")
     marker.add_data_point(current, 0)
     marker.add_data_point(current, SENS_RANK_CAP)
 
-    frame = slide.shapes.add_chart(XL_CHART_TYPE.XY_SCATTER_LINES, Inches(x), Inches(y), Inches(w), Inches(h), cd)
-    chart = frame.chart
+    chart = slide.shapes.add_chart(XL_CHART_TYPE.XY_SCATTER_LINES, Inches(x), Inches(y), Inches(w), Inches(h),
+                                   cd).chart
     _style_chart(chart)
-    # Cùng màu theo thứ tự hạng như hình độ nhạy trong báo cáo, để người xem đối chiếu được hai bản.
-    colors = [PALETTE[k] for k in ("blue", "orange", "green", "red", "purple")]
     plot_series = list(chart.plots[0].series)
-    for series, color, cut in zip(plot_series, colors, clipped):
+    for series, k in zip(plot_series, owners):
+        color = LINE_COLORS[k]
         series.smooth = False
         line = series.format.line
-        line.color.rgb, line.width = rgb(color[1:]), Pt(3.5 if series is plot_series[0] else 2.5)
-        series.marker.style, series.marker.size = XL_MARKER_STYLE.CIRCLE, 8
+        line.color.rgb, line.width = rgb(color), Pt(3.5 if k == 0 else 2.5)
+        series.marker.style, series.marker.size = XL_MARKER_STYLE.CIRCLE, 7
         series.marker.format.fill.solid()
-        series.marker.format.fill.fore_color.rgb = rgb(color[1:])
-        series.marker.format.line.color.rgb = rgb(color[1:])
-        if cut is not None:
-            series.points[cut].marker.style = XL_MARKER_STYLE.NONE
+        series.marker.format.fill.fore_color.rgb = rgb(color)
+        series.marker.format.line.color.rgb = rgb(color)
     m = plot_series[-1]
     m.smooth = False
     m.marker.style = XL_MARKER_STYLE.NONE
@@ -978,9 +1150,9 @@ def _sensitivity_chart(slide, scenario: dict, sens: dict, x: float, y: float, w:
 
     xa, ya = chart.category_axis, chart.value_axis
     _quiet_axis(xa, gridlines=False)
-    xa.minimum_scale, xa.maximum_scale, xa.major_unit = 0, float(table.index.max()), 0.1
+    xa.minimum_scale, xa.maximum_scale, xa.major_unit = 0, 1, 0.1
     xa.tick_labels.number_format, xa.tick_labels.number_format_is_linked = "0.0", False
-    _axis_title(xa, "Trọng số của C4 (giá trị thị trường)")
+    _axis_title(xa, f"Trọng số «{goal}»")
     _quiet_axis(ya, gridlines=True)
     ya.minimum_scale, ya.maximum_scale, ya.major_unit = 0, SENS_RANK_CAP, 5
     # Hạng 1 nằm ở đỉnh như bảng xếp hạng; trục hoành vẫn ở dưới vì nó cắt trục tung tại giá trị lớn nhất.
@@ -989,59 +1161,75 @@ def _sensitivity_chart(slide, scenario: dict, sens: dict, x: float, y: float, w:
     # Không có hạng 0: ẩn nhãn 0 để vạch trên cùng không bị đọc nhầm là một hạng.
     ya.tick_labels.number_format, ya.tick_labels.number_format_is_linked = '[=0]"";0', False
     _axis_title(ya, f"Hạng TOPSIS (≤ {SENS_RANK_CAP})")
-    # Chú giải đặt đè lên nửa phải của vùng vẽ để không lấy bớt chiều cao; chỉ an toàn khi mọi đường đã rời trục
-    # trước đó, nên build dừng nếu dữ liệu đổi khiến một đường kéo dài sang vùng này.
-    assert max(ends) < LEGEND_FROM, f"đường độ nhạy kéo dài tới {max(ends):.2f}, chú giải sẽ che mất"
+    # Một cầu thủ có thể thành nhiều đoạn khi rơi khỏi trục rồi quay lại; chú giải chỉ giữ đoạn đầu của mỗi người.
     chart.has_legend = True
-    chart.legend.position, chart.legend.include_in_layout = XL_LEGEND_POSITION.RIGHT, True
+    chart.legend.position, chart.legend.include_in_layout = XL_LEGEND_POSITION.BOTTOM, False
     chart.legend.font.size = Pt(CHART_PT)
+    legend = chart.legend._element
+    seen = set()
+    for idx, k in enumerate(owners):
+        if k in seen:
+            entry = etree.SubElement(legend, qn("c:legendEntry"))
+            etree.SubElement(entry, qn("c:idx")).set("val", str(idx))
+            etree.SubElement(entry, qn("c:delete")).set("val", "1")
+        seen.add(k)
+    # Schema của c:legend đòi legendEntry đứng ngay sau c:legendPos.
+    pos = legend.find(qn("c:legendPos"))
+    for entry in legend.findall(qn("c:legendEntry")):
+        legend.remove(entry)
+        pos.addnext(entry)
+        pos = entry
 
 
-def s14_sensitivity(deck: Deck, ctx: dict, f: dict) -> list[str]:
-    slide = deck.new("Độ nhạy và so sánh TOPSIS–SAW")
-    ch1 = ctx["extra"]["ch5"]["s1"]
-    sens = ctx["s1"]["sensitivity_c4"]
-    after = ch1["c4_after"]
-    fig_w, chart_h = 7.9, 4.45
-    s1 = f["demo"]["scenarios"]["s1"]
-    assert fmt(s1["c4_weight"]) == fmt(ch1["c4_current"]), "trọng số C4 hiện tại khác báo cáo"
-    _sensitivity_chart(slide, s1, sens, MARGIN, TOP - 0.1, fig_w, chart_h)
-    below = TOP - 0.1 + chart_h + 0.1
+def s17_sensitivity(deck: Deck, ctx: dict, f: dict) -> list[str]:
+    slide = deck.new("Độ nhạy theo trọng số mục tiêu")
+    d = f["demo"]["scenarios"]["s1"]
+    sens, rep = d["sens"], ctx["s1"]["sensitivity"]
+    h = d["run"].hierarchy
+    goal = GOAL_NAME[d["sens_goal"]]
+    a, b = sens.stable
+    assert (round(a, 2), round(b, 2)) == (round(rep["a"], 2), round(rep["b"], 2)), "khoảng ổn định khác báo cáo"
+    after = ctx["extra"]["ch5"]["s1"]["after"]
+    fig_w, chart_h = 6.8, 4.55
+    _sensitivity_chart(slide, sens.table, h.goal_weights[d["sens_goal"]], goal, MARGIN, TOP - 0.15, fig_w, chart_h)
+    below = TOP - 0.15 + chart_h + 0.1
     text(slide, MARGIN, below, fig_w, BOTTOM - below, [
-        [R("Kịch bản 1: ", bold=True, color=GREEN),
-         R(f"{sens['top1']} giữ hạng 1 khi w(C4) ∈ [{f2(sens['a'])}; {f2(sens['b'])}] (hiện tại "
-           f"{fmt(ch1['c4_current'])}); tại {f2(after['weight'])}, {after['leader']} lên đầu")],
-    ], size=BODY_PT, margin=0)
-    x = MARGIN + fig_w + 0.35
+        [R("KB1: ", bold=True, color=GREEN),
+         R(f"{rep['top1']} giữ hạng 1 khi W ∈ [{f2(a)}; {f2(b)}] (hiện tại {f3(rep['current'])}); tại "
+           f"{f2(after['weight'])}, {after['leader']} lên đầu")],
+    ], size=LABEL_PT, margin=0)
+    x = MARGIN + fig_w + 0.3
     w = SLIDE_W - MARGIN - x
-    text(slide, x, TOP + 0.05, w, 0.5, [R("TOPSIS và SAW", bold=True, color=NAVY)], size=LEAD_PT, margin=0, after=0)
-    for i, key in enumerate(SCENARIOS):
-        y = TOP + 0.65 + i * 1.3
-        card(slide, x, y, w, 1.15, NAVY_TINT)
-        text(slide, x + 0.2, y + 0.08, w - 0.4, 1.0, [
-            [R(f"Kịch bản {key[-1]}: ", bold=True, color=NAVY), R(f"ρ = {f3(ctx[key]['spearman'])}", bold=True,
-                                                                 color=GREEN)],
-            f"top-10 trùng {ctx[key]['overlap']}/10",
-        ], size=BODY_PT, margin=0, after=2)
-    saw_top = ch1["saw_top"]
-    text(slide, x, TOP + 3.3, w, BOTTOM - TOP - 3.3, [
-        "Thống nhất thứ tự tổng thể, khác ở nhóm đầu",
-        f"KB1: SAW xếp {saw_top['name']} đầu (TOPSIS #{saw_top['rank']}) vì bù trừ điểm yếu ở C1",
-    ], size=BODY_PT, bullets=True, after=10)
+    text(slide, x, TOP - 0.1, w, 0.45, [R("Khoảng ổn định của top-1", bold=True, color=NAVY)], size=SMALL_PT, margin=0,
+         after=0)
+    rows = [["KB", "Mục tiêu", "W", "Khoảng"]]
+    for key in SCENARIOS:
+        ch = ctx["extra"]["ch5"][key]
+        for g, (lo, hi) in ch["stable"].items():
+            rows.append([key[-1], GOAL_NAME[g], f2(ch["goal_weights"][GOAL_NAME[g]]), f"[{f2(lo)}; {f2(hi)}]"])
+    C, L = PP_ALIGN.CENTER, PP_ALIGN.LEFT
+    table(slide, x, TOP + 0.4, [0.55, 2.0, 0.7, w - 3.25], rows, row_h=0.42, size=15, align=[C, L, C, C])
+    y = TOP + 0.4 + len(rows) * 0.42 + 0.25
+    text(slide, x, y, w, BOTTOM - y, [
+        [R("TOPSIS–SAW: ", bold=True, color=NAVY),
+         R(f"ρ = {f3(ctx['s1']['spearman'])} và {f3(ctx['s2']['spearman'])}; top-10 trùng "
+           f"{ctx['s1']['overlap']}/10 và {ctx['s2']['overlap']}/10")],
+    ], size=LABEL_PT, margin=0, after=0)
+    m1 = ctx["extra"]["ch5"]["s2"]["stable"]["M1"]
     return [
-        "Trọng số AHP là chủ quan, nên nhóm kiểm tra độ vững của kết quả bằng phân tích độ nhạy.",
-        f"Ở kịch bản 1, khi trọng số giá trị thị trường C4 chạy từ 0 đến 0.6, {sens['top1']} giữ hạng 1 trong khoảng "
-        f"{f2(sens['a'])} đến {f2(sens['b'])}; trọng số hiện tại là {fmt(ch1['c4_current'])}, và tại "
-        f"{f2(after['weight'])} thì {after['leader']}, giá {short(after['leader_price_m'])} triệu euro, lên đầu.",
-        f"So với SAW, hệ số Spearman là {f3(ctx['s1']['spearman'])} và {f3(ctx['s2']['spearman'])}, tức hai phương "
-        "pháp thống nhất về thứ tự tổng thể.",
-        f"Khác biệt nằm ở nhóm đầu: top-10 trùng {ctx['s1']['overlap']} người ở kịch bản 1 nhưng "
-        f"{ctx['s2']['overlap']} người ở kịch bản 2, vì ở kịch bản 1 SAW cho bù trừ điểm yếu ở C1 bằng các tiêu chí "
-        f"khác, nên {saw_top['name']} đứng đầu SAW nhưng chỉ thứ {saw_top['rank']} theo TOPSIS.",
+        "Trọng số mục tiêu là chủ quan, nên hệ thống cho người dùng thử thay đổi trọng số của một mục tiêu, các mục "
+        "tiêu còn lại co giãn theo tỷ lệ.",
+        f"Ở kịch bản 1, {rep['top1']} giữ hạng 1 khi trọng số {goal.lower()} nằm trong {f2(a)} đến {f2(b)}; hiện tại "
+        f"là {f3(rep['current'])}. Từ {f2(after['weight'])}, {after['leader']}, {after['leader_age']:.0f} tuổi, lên "
+        "đầu: người dùng biết chính xác ở mức ưu tiên nào thì nên cân nhắc một cầu thủ đã chín muồi.",
+        f"Bảng bên phải lặp lại cho mọi mục tiêu. Ở kịch bản 2, khoảng theo hiệu quả ngay chỉ từ {f2(m1[0])} đến "
+        f"{f2(m1[1])}, nên kết quả nên đọc như một danh sách ngắn.",
+        f"So với SAW, hệ số Spearman là {f3(ctx['s1']['spearman'])} và {f3(ctx['s2']['spearman'])}: hai phương pháp "
+        "thống nhất về thứ tự tổng thể.",
     ]
 
 
-def s15_verification(deck: Deck, ctx: dict, f: dict) -> list[str]:
+def s18_verification(deck: Deck, ctx: dict, f: dict) -> list[str]:
     slide = deck.new("Kiểm chứng và kiểm thử")
     lec, lec_x = ctx["ahp_lecture"], ctx["extra"]["ahp_lecture"]
     norm = ctx["extra"]["norm"]
@@ -1055,8 +1243,8 @@ def s15_verification(deck: Deck, ctx: dict, f: dict) -> list[str]:
     text(slide, MARGIN, TOP + 0.65 + 4 * 0.47 + 0.25, 7.4, 2.3, [
         f"Thứ hạng {lec_x['ranking']} trùng slide; lệch lớn nhất {fmt(lec_x['max_diff'])}",
         f"Gauss (tr. 83): σ = {fmt(norm['sigma_mean'])}, khớp {norm['slide_sigma']} của slide",
-        "Tính tay 5 cầu thủ (chuẩn hoá lại trên 5 người): C* khớp chương trình tới 4 chữ số",
-    ], size=BODY_PT, bullets=True, after=8)
+        "Tính tay top-5 kịch bản 2: khớp chương trình tới 4 chữ số",
+    ], size=SMALL_PT, bullets=True, after=8)
     tests = ctx["extra"]["tests"]
     assert set(tests["counts"]) == set(TEST_GROUPS), "Nhóm kiểm thử đổi: cập nhật TEST_GROUPS"
     x, w = 8.4, SLIDE_W - MARGIN - 8.4
@@ -1068,32 +1256,30 @@ def s15_verification(deck: Deck, ctx: dict, f: dict) -> list[str]:
     groups = [f"{TEST_GROUPS[g]}: {n}" for g, n in sorted(tests["counts"].items(), key=lambda kv: -kv[1])]
     half = (len(groups) + 1) // 2
     for col, chunk in enumerate((groups[:half], groups[half:])):
-        text(slide, x + 0.3 + col * (w - 0.6) / 2, TOP + 2.1, (w - 0.6) / 2, 1.7, chunk, size=BODY_PT, margin=0,
+        text(slide, x + 0.3 + col * (w - 0.6) / 2, TOP + 2.1, (w - 0.6) / 2, 1.7, chunk, size=SMALL_PT, margin=0,
              after=6)
-    text(slide, x + 0.3, TOP + 3.55, w - 0.6, BOTTOM - TOP - 3.65,
-         ["Có test cho các ca dễ lỗi: 2 ứng viên, cột hằng, CR ≥ 0.10, chọn dưới 2 cầu thủ"], size=BODY_PT,
-         margin=0, after=0)
+    text(slide, x + 0.3, TOP + 3.45, w - 0.6, BOTTOM - TOP - 3.55,
+         [f"Có test cho ca dễ lỗi: < {MIN_CANDIDATES} ứng viên, chưa chọn mục tiêu, CR ≥ 0.10, 1 mục tiêu"],
+         size=SMALL_PT, margin=0, after=0)
     return [
         "Nhóm kiểm chứng tính đúng đắn theo ba cách.",
         f"Thứ nhất, tái tạo ví dụ AHP chọn nghề nghiệp ở trang 105 đến 107 của bài giảng: thứ hạng "
-        f"{lec_x['ranking'].replace('>', 'lớn hơn')} trùng slide, chênh lệch lớn nhất {fmt(lec_x['max_diff'])}, có "
-        f"thể do làm tròn hoặc do phương pháp xấp xỉ; ví dụ chuẩn hoá Gauss ở trang 83 cũng cho đúng sigma "
-        f"{norm['slide_sigma']}.",
-        "Thứ hai, ví dụ tính tay 5 cầu thủ trong báo cáo, chuẩn hoá lại trên chính 5 người đó, khớp kết quả chương "
-        "trình tới 4 chữ số thập phân.",
-        f"Thứ ba, cả {tests['total']} ca kiểm thử tự động đều đạt, gồm cả các tình huống dễ gây lỗi như chỉ còn "
-        "2 ứng viên, cột có giá trị bằng nhau hay ma trận AHP mâu thuẫn.",
+        f"{lec_x['ranking'].replace('>', 'lớn hơn')} trùng slide, chênh lệch lớn nhất {fmt(lec_x['max_diff'])}; ví dụ "
+        f"chuẩn hoá Gauss ở trang 83 cũng cho đúng sigma {norm['slide_sigma']}.",
+        "Thứ hai, ví dụ tính tay top-5 kịch bản 2 trong báo cáo khớp kết quả chương trình tới 4 chữ số thập phân.",
+        f"Thứ ba, cả {tests['total']} ca kiểm thử tự động đều đạt, gồm các tình huống dễ lỗi như còn quá ít ứng viên, "
+        "chưa chọn mục tiêu, ma trận so sánh mâu thuẫn hay chỉ có một mục tiêu.",
     ]
 
 
-def s16_limits(deck: Deck, ctx: dict, f: dict) -> list[str]:
+def s19_limits(deck: Deck, ctx: dict, f: dict) -> list[str]:
     slide = deck.new("Hạn chế và hướng phát triển")
-    n_gk = ctx["extra"]["data"]["n_goalkeepers"]
+    n_gk = ctx["data"]["n_goalkeepers"]
     cols = [
         ("Hạn chế", NAVY_TINT, NAVY, [
             "Chỉ có giải VĐQG, lát cắt 7/2026; giá Transfermarkt là ước tính, không có lương",
-            f"Không có chỉ số phòng ngự, thủ môn: hậu vệ đánh giá gián tiếp, loại {n_gk} thủ môn",
-            "Ma trận mặc định là nhận định của nhóm, chưa qua chuyên gia",
+            f"Không có chỉ số phòng ngự, thủ môn: hậu vệ đánh giá gián tiếp, {n_gk} thủ môn ngoài phạm vi",
+            "Luật gợi ý và ngưỡng là nhận định của nhóm, chưa qua chuyên gia",
         ]),
         ("Hướng phát triển", GREEN_TINT, GREEN, [
             "ELECTRE, PROMETHEE: so sánh hơn cấp, hạn chế bù trừ giữa tiêu chí",
@@ -1111,14 +1297,15 @@ def s16_limits(deck: Deck, ctx: dict, f: dict) -> list[str]:
     return [
         "Hệ thống còn một số hạn chế.",
         f"Dữ liệu chỉ có thống kê giải vô địch quốc gia, không có chỉ số phòng ngự và thủ môn, nên hậu vệ chỉ được "
-        f"đánh giá gián tiếp và {n_gk} thủ môn bị loại; giá Transfermarkt cũng chỉ là ước tính.",
-        "Ma trận AHP mặc định là nhận định của nhóm, chưa được chuyên gia kiểm định.",
+        f"đánh giá gián tiếp và {n_gk} thủ môn nằm ngoài phạm vi; giá Transfermarkt cũng chỉ là ước tính.",
+        "Các luật gợi ý mục tiêu và ngưỡng của chúng là nhận định của nhóm, chưa được chuyên gia kiểm định; dù vậy "
+        "chúng chỉ là gợi ý, người dùng vẫn quyết định.",
         "Hướng phát triển gồm thêm ELECTRE hoặc PROMETHEE để đối chiếu không bù trừ, mở rộng thành hệ trợ giúp quyết "
         "định nhóm cho nhiều chuyên gia tuyển trạch với toán tử OWA, và bổ sung dữ liệu chi tiết hơn.",
     ]
 
 
-def s17_roles(deck: Deck, ctx: dict, f: dict) -> list[str]:
+def s20_roles(deck: Deck, ctx: dict, f: dict) -> list[str]:
     slide = deck.new("Phân công công việc")
     ranges = presenter_ranges()
     rows = [
@@ -1127,7 +1314,7 @@ def s17_roles(deck: Deck, ctx: dict, f: dict) -> list[str]:
         ["Thành viên 2", "Mô hình, hội thoại", "Chương 3, 5", f"Slide {ranges['TV2']}, demo"],
         ["Cả hai", "Kiểm thử bản demo", "Chương 6", "Làm slide, hỏi đáp"],
     ]
-    table(slide, MARGIN, TOP + 0.1, [2.35, 3.25, 2.95, 3.58], rows, row_h=0.62)
+    table(slide, MARGIN, TOP + 0.1, [2.35, 3.0, 2.6, 4.18], rows, row_h=0.62)
     y = TOP + 0.1 + 4 * 0.62 + 0.55
     text(slide, MARGIN, y, CONTENT_W, 0.45, [R("Thứ tự trình bày", bold=True, color=NAVY)], size=LEAD_PT, margin=0,
          after=0)
@@ -1139,7 +1326,7 @@ def s17_roles(deck: Deck, ctx: dict, f: dict) -> list[str]:
         shape(slide, MSO_SHAPE.RECTANGLE, MARGIN + (i - 1) * (w + gap), y + 0.6, w, 0.62, fills[who],
               paras=[R(str(i), bold=True, color=WHITE)], size=LABEL_PT, align=PP_ALIGN.CENTER,
               anchor=MSO_ANCHOR.MIDDLE, after=0, margin=0)
-    demo_i = [b for b, _ in SLIDES].index(s11_demo)
+    demo_i = slide_no(s13_demo) - 1
     text(slide, MARGIN + demo_i * (w + gap) - 0.6, y + 1.27, w + 1.2, 0.4, [R("↑ demo", bold=True, color=GREEN)],
          size=LABEL_PT, align=PP_ALIGN.CENTER, margin=0, after=0)
     legend = [[R("■ ", color=NAVY), R("Thành viên 1    "), R("■ ", color=GREEN), R("Thành viên 2")]]
@@ -1153,37 +1340,40 @@ def s17_roles(deck: Deck, ctx: dict, f: dict) -> list[str]:
     ]
 
 
-def s18_conclusion(deck: Deck, ctx: dict, f: dict) -> list[str]:
+def s21_conclusion(deck: Deck, ctx: dict, f: dict) -> list[str]:
     slide = deck.new("Kết luận")
     tests = ctx["extra"]["tests"]
-    n_tabs = len(f["demo"]["tabs"])
-    text(slide, MARGIN, TOP + 0.15, 7.4, BOTTOM - TOP - 0.2, [
-        f"HTGQĐ hướng mô hình chạy được: đủ 4 hệ con, giao diện {n_tabs} tab theo 3 giai đoạn của Simon",
-        "Kết hợp Hội, Loại bỏ dần, Trội, AHP, TOPSIS, SAW, kèm giải thích và độ nhạy",
-        f"Kiểm chứng bằng ví dụ bài giảng, tính tay 5 cầu thủ, {tests['passed']}/{tests['total']} ca kiểm thử đạt",
-        "Độ nhạy và SAW tách đề xuất vững (kịch bản 2) khỏi đề xuất mong manh (kịch bản 1)",
+    common = ctx["cmp"]["common_top10"]
+    text(slide, MARGIN, TOP + 0.15, 7.6, BOTTOM - TOP - 0.2, [
+        "CLB chọn mục tiêu; hệ dựng cây ĐÍCH → mục tiêu → tiêu chí, AHP hai tầng",
+        "Ràng buộc chỉ khi người dùng bật; mong muốn được chấm bằng hàm giá trị",
+        f"Cùng nhu cầu, khác mục tiêu: {common}/10 cầu thủ chung; giải thích theo mục tiêu, so với đội",
+        f"Kiểm chứng: ví dụ bài giảng, tính tay, {tests['passed']}/{tests['total']} kiểm thử; độ nhạy cho biết đề "
+        "xuất vững đến đâu",
     ], size=BODY_PT, bullets=True, after=16)
-    x = 8.5
+    x = 8.6
     card(slide, x, TOP + 0.15, SLIDE_W - MARGIN - x, BOTTOM - TOP - 0.2, NAVY,
          paras=[R("Cảm ơn thầy và các bạn đã lắng nghe!", bold=True, color=WHITE),
                 R("Hỏi đáp", bold=True, color=PALE, size=36)],
          size=26, align=PP_ALIGN.CENTER, anchor=MSO_ANCHOR.MIDDLE, after=18, margin=0.3)
     return [
-        "Tóm lại, nhóm đã xây dựng một hệ trợ giúp quyết định hướng mô hình chạy được, đủ bốn hệ con của bài giảng "
-        "và đi đúng ba giai đoạn ra quyết định của Simon.",
-        "Hệ thống kết hợp Hội, Loại bỏ dần, Trội, AHP, TOPSIS và SAW, có giải thích kết quả và phân tích độ nhạy.",
-        f"Tính đúng đắn được kiểm chứng bằng ví dụ của bài giảng, ví dụ tính tay và {tests['passed']} trên "
-        f"{tests['total']} ca kiểm thử đạt; độ nhạy và SAW cho biết đề xuất nào vững, đề xuất nào mong manh.",
-        "Nhóm em xin cảm ơn thầy và các bạn đã lắng nghe, và sẵn sàng trả lời câu hỏi.",
+        "Tóm lại, sau góp ý giữa kỳ, hệ thống được dựng lại quanh lựa chọn của người dùng: CLB chọn mục tiêu, hệ "
+        "dựng cây đích, mục tiêu, tiêu chí và lấy trọng số bằng AHP hai tầng từ các so sánh của người dùng.",
+        "Ràng buộc chỉ áp dụng khi người dùng bật; những gì chỉ là mong muốn được chấm điểm bằng hàm giá trị.",
+        f"Hai CLB cùng nhu cầu nhưng khác mục tiêu nhận hai danh sách với {common} cầu thủ chung trong top-10, kèm "
+        "lời giải thích theo mục tiêu và so với đội hiện có.",
+        f"Tính đúng đắn được kiểm chứng bằng ví dụ bài giảng, ví dụ tính tay và {tests['passed']} trên "
+        f"{tests['total']} ca kiểm thử. Nhóm em xin cảm ơn thầy và các bạn, và sẵn sàng trả lời câu hỏi.",
     ]
 
 
-# Thứ tự slide theo mục 6.15 của spec; mỗi thành viên trình bày phần hệ con mình phụ trách (bảng phân công, slide 17).
+# Mỗi thành viên trình bày phần hệ con mình phụ trách (bảng phân công, slide 20); demo do TV2 thực hiện.
 SLIDES = [
-    (s01_cover, "TV1"), (s02_problem, "TV1"), (s03_goals, "TV1"), (s04_process, "TV1"), (s05_data, "TV1"),
-    (s06_architecture, "TV1"), (s07_criteria, "TV1"), (s08_filter, "TV1"), (s09_ahp, "TV2"), (s10_topsis, "TV2"),
-    (s11_demo, "TV2"), (s12_scenario1, "TV2"), (s13_scenario2, "TV2"), (s14_sensitivity, "TV2"),
-    (s15_verification, "TV2"), (s16_limits, "TV2"), (s17_roles, "TV1"), (s18_conclusion, "TV2"),
+    (s01_cover, "TV1"), (s02_problem, "TV1"), (s03_feedback, "TV1"), (s04_process, "TV1"), (s05_data, "TV1"),
+    (s06_architecture, "TV1"), (s07_hierarchy, "TV1"), (s08_suggestion, "TV1"), (s09_constraints, "TV1"),
+    (s10_values, "TV1"), (s11_ahp, "TV2"), (s12_topsis, "TV2"), (s13_demo, "TV2"), (s14_scenario1, "TV2"),
+    (s15_scenario2, "TV2"), (s16_compare, "TV2"), (s17_sensitivity, "TV2"), (s18_verification, "TV2"),
+    (s19_limits, "TV2"), (s20_roles, "TV1"), (s21_conclusion, "TV2"),
 ]
 
 
@@ -1205,7 +1395,7 @@ def build_deck(ctx: dict, f: dict) -> Presentation:
     for builder, presenter in SLIDES:
         sentences = builder(deck, ctx, f)
         deck.notes(deck.slides[-1], presenter, sentences)
-    assert len(deck.prs.slides) == 18, "Spec mục 6.15 yêu cầu đúng 18 slide"
+    assert len(deck.prs.slides) == len(SLIDES)
     core = deck.prs.core_properties
     core.title = "Hệ trợ giúp quyết định chuyển nhượng cầu thủ bóng đá"
     core.author = core.last_modified_by = "Nhóm thực hiện"
@@ -1233,117 +1423,151 @@ def _check_labels(labels: list[str]) -> None:
 def demo_script(ctx: dict, f: dict) -> str:
     demo = f["demo"]
     tabs = demo["tabs"]
-    d0 = demo["default"]
     k1, k2 = demo["scenarios"]["s1"], demo["scenarios"]["s2"]
-    r1, r2 = k1["req"], k2["req"]
+    s1, s2 = ctx["s1"], ctx["s2"]
+    e1, e2 = s1["explanations"][0], s2["explanations"][0]
     t1, t2 = k1["top"], k2["top"]
-    e1 = ctx["s1"]["explanations"][0]
-    e2 = ctx["s2"]["explanations"][0]
-    bad = demo["inconsistent"]
-    n_pairs = ctx["extra"]["ahp_defaults"]["n_pairs"]
-    a, b = k1["c4_stable"]
-    pos1, pos2 = POSITIONS[r1.position], POSITIONS[r2.position]
-    sub = ", ".join(r2.sub_positions)
+    cr = demo["cr_demo"]
+    thr = ctx["extra"]["pipeline"]["cr_threshold"]
+    after = ctx["extra"]["ch5"]["s1"]["after"]
+    top_k = demo["scenario_top"]
     lab = {
-        "pos": "Vị trí", "sub": "Vị trí chi tiết (để trống = tất cả)", "budget": "Ngân sách tối đa (triệu €)",
-        "age": "Độ tuổi", "ideal": "Tuổi lý tưởng", "reset": "Khôi phục mặc định",
-        "compare": "Chọn 2–4 cầu thủ để so sánh", "sens": "Tiêu chí cần thay đổi trọng số",
-        "rho": "Spearman TOPSIS–SAW", "overlap": "Trùng nhau trong top-10", "status": "Trạng thái",
+        "pick": "Nạp ví dụ có sẵn", "load": "Nạp ví dụ", "goals": "Mục tiêu bạn theo đuổi",
+        "save": "Lưu kịch bản hiện tại", "sens": "Mục tiêu cần thay đổi trọng số", "rho": "Spearman TOPSIS–SAW",
+        "overlap": "Trùng nhau trong top-10", "cap": "Không vượt ngân sách", "funnel": "Phễu ràng buộc",
     }
     _check_labels(list(lab.values()) + tabs + [
-        "Nhu cầu chuyển nhượng", "Phễu lọc theo từng luật", "Ứng viên còn lại", "Vì sao #", "✓ Nhất quán",
-        "✗ Chưa nhất quán", "Ma trận so sánh chưa nhất quán", "Trọng số hiện tại", "giữ vị trí số 1 khi trọng số",
-        "Không bị trội (✓)", "ứng viên không bị trội",
-        'f"C{i + 1} so với C{j + 1}"', "Trọng số các tiêu chí",
+        "Đội hiện có ở vị trí này", "Số cầu thủ", "Tuổi trung bình", "Hết hợp đồng trong ≤ 1 năm", "Ứng viên (",
+        "Gợi ý từ tình hình của bạn", "Cây quyết định và trọng số", "Trọng số toàn cục", "nhất quán",
+        "Cặp mâu thuẫn nhất", "nên đặt khoảng", "Vì sao #", "Điểm đến từ", "So sánh cầu thủ theo mục tiêu",
+        "giữ vị trí số 1 khi trọng số", "Trọng số hiện tại", "So sánh các kịch bản (what-if)",
+        "cầu thủ chung trong top-",
+        "Kịch bản {chr(ord('A')",
     ])
 
-    def notes_md(e: dict) -> str:
-        return "; ".join(f"“{n}”" for n in e["notes"]) or "không có"
+    def sliders_md(d: dict) -> str:
+        return "; ".join(f"“{label}” = {v}" for _, label, v in d["sliders"])
 
-    thr = ctx["extra"]["pipeline"]["cr_threshold"]
-    sw = lambda v: "nhất quán" if v < thr else "chưa nhất quán"  # noqa: E731
-    nd1 = int(k1["ranked"]["non_dominated"].sum())
-    assert sw(k1["cr"]) == sw(k2["cr"]) == "nhất quán" and sw(bad["cr"]) == "chưa nhất quán"
-    add = ", ".join(demo["compare_add"])
-    shown = ", ".join(demo["compare_shown"])
-    compare_action = (f"Ô “{lab['compare']}” đang giữ {shown} từ lựa chọn trước (app giữ lựa chọn còn hợp lệ). "
-                      + (f"Thêm {add} để đủ top-3." if add else "Ô đã đúng top-3."))
-    if demo["compare_remove"]:
-        compare_action += f" Bỏ {', '.join(demo['compare_remove'])}."
-    edits = ", ".join(f"“{x['label']}” từ {x['from']} lên {x['to']}" if x["to"] == "9" else
-                      f"“{x['label']}” từ {x['from']} xuống {x['to']}" for x in bad["edits"])
+    def cr_md(d: dict) -> str:
+        parts = []
+        for title, lv in zip(["Ma trận các mục tiêu"] + [f"Ma trận tiêu chí của «{GOAL_NAME[g]}»"
+                                                         for g in d["run"].hierarchy.goals.codes], d["levels"]):
+            if len(lv.codes) >= 3:
+                assert lv.result.consistent
+                parts.append(f"“{title}: CR = {lv.result.cr:.3f} < {thr:.2f} ✓ nhất quán”")
+        return ", ".join(parts)
+
+    def goal_weights(key: str) -> str:
+        return ", ".join(f"{g} {w:.3f}" for g, w in ctx["extra"]["ch5"][key]["goal_weights"].items())
+
+    def chosen_md(key: str) -> str:
+        suggested = {g for g, _ in ctx[key]["suggestions"]}
+        return ", ".join(f"“{g}{' 💡' if g in suggested else ''}”" for g in ctx[key]["goals"])
+
+    def chart_md(d: dict) -> str:
+        n_goals = len(d["run"].hierarchy.goals.codes)
+        kind = "radar" if n_goals >= 3 else "cột nhóm"
+        return f"biểu đồ {kind} {n_goals} mục tiêu cho {', '.join(r['name'] for r in d['top'][:3])}"
+
+    sq1, sq2 = s1["squad"], s2["squad"]
+    rm1 = k1["removed"]
+    added2 = [g for g in s2["goals"] if g not in {g for g, _ in s2["suggestions"]}]
+    note2 = next(n for n in e2["notes"] if n.startswith("Rủi ro"))
+    a, b = k1["sens"].stable
+    sens_goal = GOAL_NAME[k1["sens_goal"]]
+    names1 = ", ".join(r["name"] for r in t1[:top_k])
+    names2 = ", ".join(k2["run"].ranked["name"].head(top_k))
+    assert demo["common_top"] == 0, "Bước 11 nói hai kịch bản không có cầu thủ chung"
+    results_slide, demo_slide = slide_no(s14_scenario1), slide_no(s13_demo)
 
     steps = [
         ("Mở ứng dụng", 20,
-         "Chuyển sang cửa sổ trình duyệt đang mở `http://localhost:8501` (app đã chạy sẵn, đã tải lại trang nên ở "
-         "trạng thái mặc định).",
-         f"Đây là giao diện của hệ thống. Thanh bên trái để nhập nhu cầu chuyển nhượng, ứng với giai đoạn tìm hiểu; "
-         f"{len(tabs)} tab bên phải đi theo giai đoạn phân tích và lựa chọn.",
-         f"Thanh bên “Nhu cầu chuyển nhượng” ở giá trị mặc định ({POSITIONS[d0.position]}, ngân sách "
-         f"{short(d0.max_budget_m)}, tuổi {d0.age_min:.0f}–{d0.age_max:.0f}, tuổi lý tưởng {d0.ideal_age:.0f}, "
-         f"{d0.min_minutes} phút); {len(tabs)} tab từ “{tabs[0]}” đến “{tabs[-1]}”."),
-        ("Kịch bản 1: phễu lọc", 55,
-         f"Giữ “{lab['pos']}” = {pos1}; đổi “{lab['budget']}” thành **{short(r1.max_budget_m)}** rồi nhấn Enter. "
-         f"Mở tab “{tabs[0]}”.",
-         f"Kịch bản 1: một CLB tầm trung cần {pos1.lower()} với ngân sách {short(r1.max_budget_m)} triệu euro. Phễu "
-         f"áp dụng các luật theo kiểu Loại bỏ dần: luật Vị trí loại nhiều nhất, {k1['removed']['Vị trí']} người, rồi "
-         f"luật Số phút thi đấu loại {k1['removed']['Số phút thi đấu']}. Còn lại {k1['n']} ứng viên; cột Không bị "
-         f"trội cho thấy {nd1} người không bị ai trội hơn, nên kiểm tra trội chỉ để tham khảo.",
-         f"Bảng “Phễu lọc theo từng luật”: dòng “Vị trí” bị loại {k1['removed']['Vị trí']}, dòng “Số phút thi đấu” "
-         f"bị loại {k1['removed']['Số phút thi đấu']}; tiêu đề **“Ứng viên còn lại ({k1['n']})”**; dòng chú thích "
-         f"“… **{nd1}/{k1['n']} ứng viên không bị trội** (✓) …” và cột “Không bị trội (✓)” trong bảng ứng viên."),
-        ("Trọng số AHP và CR", 40,
-         f"Mở tab “{tabs[1]}”; chỉ vào thanh trượt “C1 so với C2” (= {demo['c1_vs_c2_attack']}) và dòng chỉ số cuối "
-         "tab.",
-         f"Đây là {n_pairs} so sánh cặp theo thang Saaty, nạp sẵn từ ma trận mặc định cho {pos1.lower()}. Trọng số "
-         f"là vectơ riêng; CR bằng {f3(k1['cr'])}, nhỏ hơn {f2(thr)}, nên ma trận nhất quán.",
-         f"λmax = {f3(k1['lambda_max'])}, CI = {f3(k1['ci'])}, **CR = {f3(k1['cr'])}**, “{lab['status']}” = "
-         "“✓ Nhất quán”; biểu đồ “Trọng số các tiêu chí” cao nhất ở C1."),
-        ("Xếp hạng và “Vì sao #1”", 60,
-         f"Mở tab “{tabs[2]}”; chỉ dòng đầu bảng và hai chỉ số; bấm mở “Vì sao #1 — {t1[0]['name']}”.",
-         f"TOPSIS xếp {t1[0]['name']} đứng đầu với C sao {f3(t1[0]['c'])}. Mục Vì sao cho biết điểm mạnh là "
-         f"{', '.join(e1['strengths']).lower()}, điểm yếu là {', '.join(e1['weaknesses']).lower()}. SAW đồng thuận "
-         f"về tổng thể: Spearman {f2(k1['rho'])}, nhưng top-10 chỉ trùng {k1['overlap']} người.",
-         f"Hạng 1 **{t1[0]['name']}** ({t1[0]['club']}), C* = {f3(t1[0]['c'])}, Hạng SAW {t1[0]['saw_rank']}; "
-         f"“{lab['rho']}” = {f2(k1['rho'])}; “{lab['overlap']}” = {k1['overlap']}/10. Trong expander: “Điểm mạnh: "
-         f"{', '.join(e1['strengths'])}”, “Điểm yếu: {', '.join(e1['weaknesses'])}”, nhận xét: {notes_md(e1)}."),
-        ("So sánh top-3", 40,
-         f"Mở tab “{tabs[3]}”. {compare_action}",
-         f"Biểu đồ radar so sánh ba người đứng đầu trên {len(CRITERIA)} tiêu chí đã chuẩn hoá. {t1[2]['name']} rẻ "
-         "hơn, trẻ hơn và đang lên giá, nhưng ít được ra sân.",
-         f"Radar có 3 đường: {', '.join(r['name'] for r in t1)}; bảng số liệu gốc 3 dòng bên dưới."),
-        ("Độ nhạy theo C4", 50,
-         f"Mở tab “{tabs[4]}”; ở ô “{lab['sens']}” chọn “C4 Giá trị thị trường”.",
-         f"Trọng số của giá trị thị trường chạy từ 0 đến 0.6, các trọng số khác co giãn theo. {t1[0]['name']} giữ "
-         f"hạng 1 khi trọng số C4 nằm trong {f2(a)} đến {f2(b)}; nếu CLB coi trọng giá hơn nữa thì một cầu thủ rẻ hơn "
-         "vượt lên.",
-         f"Hộp xanh: “Top-1 ({t1[0]['name']}) giữ vị trí số 1 khi trọng số C4 nằm trong [{f2(a)}; {f2(b)}].”; vạch "
-         f"“Trọng số hiện tại” ở {f3(k1['c4_weight'])}."),
-        ("Kịch bản 2: trung vệ trẻ", 75,
-         f"Ở thanh bên, theo thứ tự: “{lab['pos']}” → **{pos2}** (thanh trượt AHP tự nạp ma trận của {pos2.lower()}, "
-         f"ô vị trí chi tiết được xoá); “{lab['sub']}” → **{sub}**; “{lab['budget']}” → **{short(r2.max_budget_m)}**; "
-         f"“{lab['age']}” → kéo về **{r2.age_min:.0f}–{r2.age_max:.0f}**; “{lab['ideal']}” → "
-         f"**{r2.ideal_age:.0f}**. Xem tab “{tabs[0]}”, rồi tab “{tabs[2]}”.",
-         f"Kịch bản 2: CLB lớn cần trung vệ trẻ. Luật Độ tuổi loại {k2['removed']['Độ tuổi']} người, còn luật Ngân "
-         f"sách chỉ loại {k2['removed']['Ngân sách']}: thứ khan hiếm là trung vệ trẻ đã được đá chính. "
-         f"{t2[0]['name']} đứng đầu theo cả TOPSIS lẫn SAW.",
-         f"Tab 1: **“Ứng viên còn lại ({k2['n']})”**. Tab 3: hạng 1 **{t2[0]['name']}** ({t2[0]['club']}), Hạng SAW "
-         f"{t2[0]['saw_rank']}; “{lab['rho']}” = {f2(k2['rho'])}; “{lab['overlap']}” = {k2['overlap']}/10. Nhận xét "
-         f"của #1: {notes_md(e2)}."),
-        ("Minh hoạ CR ≥ 0.10", 60,
-         f"Mở tab “{tabs[1]}”; kéo {edits}. Mở tab “{tabs[2]}” cho thấy bảng vẫn còn. Quay lại tab “{tabs[1]}”, bấm "
-         f"“{lab['reset']}”.",
-         f"Giả sử người dùng nhập mâu thuẫn: C1 hơn C2 tuyệt đối, C2 hơn C3 tuyệt đối, nhưng C3 lại hơn C1 tuyệt "
-         f"đối. CR vọt lên {f3(bad['cr'])}, hệ thống cảnh báo đỏ nhưng vẫn xếp hạng để tham khảo. Bấm khôi phục mặc "
-         "định thì ma trận trở lại nhất quán.",
-         f"Hộp đỏ “Ma trận so sánh chưa nhất quán (CR = {f3(bad['cr'])} ≥ {f2(thr)}) — nên điều chỉnh…”, "
-         f"“{lab['status']}”"
-         f" = “✗ Chưa nhất quán”; tab 3 vẫn có bảng kèm hộp đỏ (hạng 1 tạm thời là {bad['top1']}). Sau khi khôi "
-         f"phục: CR = {f3(k2['cr'])}, “✓ Nhất quán”, hạng 1 lại là {t2[0]['name']}."),
-        ("Kết thúc", 20,
-         "Chuyển về PowerPoint, sang slide 12.",
+         "Chuyển sang trình duyệt đang mở `http://localhost:8501` (app chạy sẵn; tải lại trang F5 để về trạng thái "
+         "ban đầu).",
+         f"Đây là giao diện của hệ thống: {len(tabs)} tab đi theo ba giai đoạn ra quyết định của Simon, từ nêu bài "
+         "toán, chọn mục tiêu tới xếp hạng và phân tích.",
+         f"{len(tabs)} tab từ “{tabs[0]}” đến “{tabs[-1]}”; tab ① ở giá trị mặc định, chưa chọn CLB."),
+        ("Kịch bản 1: bài toán của Valencia", 50,
+         f"Ở tab “{tabs[0]}”, ô “{lab['pick']}” đang là “{SCENARIOS['s1'].title}”; bấm “{lab['load']}”.",
+         f"Kịch bản 1: giám đốc thể thao của {s1['club']} cần một tiền đạo, ngân sách {short(s1['budget'])} triệu "
+         f"euro và không được vượt. Hệ thống đọc đội hình hiện có: {sq1['n']} tiền đạo, tuổi trung bình "
+         f"{sq1['mean_age']:.1f}, {sq1['expiring']} người sắp hết hợp đồng. Ràng buộc ngân sách do người dùng bật loại "
+         f"{rm1[lab['cap']]} người; còn {k1['n']} ứng viên.",
+         f"Mục “Đội hiện có ở vị trí này — {s1['club']}”: Số cầu thủ **{sq1['n']}**, Tuổi trung bình "
+         f"**{sq1['mean_age']:.1f}**, Hết hợp đồng trong ≤ 1 năm **{sq1['expiring']}**; ô “{lab['cap']}” được tích; "
+         f"bảng “{lab['funnel']}” dòng cuối “{lab['cap']} · Người dùng · {k1['n']} · {rm1[lab['cap']]}”; tiêu đề "
+         f"**“Ứng viên ({k1['n']})”**."),
+        ("Mục tiêu và so sánh cặp", 60,
+         f"Mở tab “{tabs[1]}”; chỉ vào hai dòng 💡, ô “{lab['goals']}”, các thanh trượt và bảng trọng số.",
+         f"Từ tình hình đội, cơ sở tri thức gợi ý {' và '.join(g for g, _ in s1['suggestions'])}; người dùng quyết "
+         "định chọn cả hai. Hệ thống dựng cây: mỗi mục tiêu kéo theo tiêu chí của nó. Người dùng so sánh cặp ở hai "
+         f"tầng, coi đầu tư dài hạn quan trọng gấp đôi; trọng số mục tiêu là {goal_weights('s1')}. Trọng số toàn cục "
+         "là tích trọng số mục tiêu và trọng số trong mục tiêu.",
+         f"Ô “{lab['goals']}”: {chosen_md('s1')}. Thanh trượt: {sliders_md(k1)}. {cr_md(k1)}. Bảng dưới “Cây quyết "
+         f"định và trọng số”, cột “Trọng số toàn cục”: "
+         + ", ".join(f"{c.name} {w:.3f}" for c, w in zip(k1["run"].hierarchy.criteria, k1["run"].hierarchy.weights))
+         + "."),
+        ("Xếp hạng và giải thích", 60,
+         f"Mở tab “{tabs[2]}”; chỉ dòng đầu bảng và hai chỉ số; bấm mở “Vì sao #1 — {t1[0]['name']}”; kéo xuống "
+         "biểu đồ so sánh.",
+         f"TOPSIS xếp {t1[0]['name']} của {t1[0]['club']}, {t1[0]['age']:.0f} tuổi, giá {short(t1[0]['price_m'])} "
+         f"triệu, đứng đầu với C sao {f3(t1[0]['c'])}. Lời giải thích nói theo mục tiêu của người dùng: điểm đến từ "
+         f"{shares(e1['contributions'])}; và so với đội: {e1['squad'][0]}. Hệ thống cũng nêu cái giá: yếu ở "
+         f"{', '.join(e1['weaknesses']).lower()}.",
+         f"Hạng 1 **{t1[0]['name']}** ({t1[0]['club']}), C* = {f3(t1[0]['c'])}, Hạng SAW {t1[0]['saw_rank']}, mục "
+         f"tiêu đóng góp nhiều nhất “{t1[0]['top_goal']}”; “{lab['rho']}” = {f2(k1['rho'])}; “{lab['overlap']}” = "
+         f"{k1['overlap']}/10. Trong expander: “Điểm đến từ: {shares(e1['contributions'])}”, “Điểm yếu: "
+         f"{', '.join(e1['weaknesses'])}”. Dưới cùng: {chart_md(k1)}."),
+        ("Độ nhạy", 40,
+         f"Mở tab “{tabs[4]}”; ô “{lab['sens']}” đang là “{sens_goal}”.",
+         f"Trọng số mục tiêu là chủ quan, nên ta thử thay đổi nó. {t1[0]['name']} giữ hạng 1 khi trọng số "
+         f"{sens_goal.lower()} nằm trong {f2(a)} đến {f2(b)}. Nếu CLB coi trọng đá được ngay hơn nữa, từ "
+         f"{f2(after['weight'])} thì {after['leader']} lên đầu.",
+         f"Hộp xanh: “Top-1 ({t1[0]['name']}) giữ vị trí số 1 khi trọng số «{sens_goal}» nằm trong "
+         f"[{f2(a)}; {f2(b)}].”; vạch “Trọng số hiện tại” ở "
+         f"{f3(k1['run'].hierarchy.goal_weights[k1['sens_goal']])}."),
+        ("Lưu kịch bản 1", 15,
+         f"Mở tab “{tabs[3]}”; bấm “{lab['save']}”.",
+         "Em lưu kết quả này để lát nữa đặt cạnh kết quả của một CLB khác.",
+         f"Bảng top-{top_k} có cột “Kịch bản A”: {names1}."),
+        (f"Minh hoạ CR ≥ {f2(thr)}", 50,
+         f"Mở tab “{tabs[1]}”; kéo thanh “{cr['edit']}” từ {cr['from']} lên **{cr['to']}**. Đọc hộp đỏ, rồi kéo thanh "
+         f"“{cr['hint_slider']}” từ {cr['hint_from']} về **{cr['hint_to']}** như hệ gợi ý.",
+         f"Giả sử người dùng đổi ý, coi {cr['a'].lower()} quan trọng hơn hẳn {cr['b'].lower()}. Các so sánh mâu "
+         f"thuẫn nhau, CR vọt lên {f3(cr['cr'])}. Hệ thống không chỉ cảnh báo mà chỉ ra cặp mâu thuẫn nhất và giá trị "
+         f"nên đặt; làm theo, CR còn {f3(cr['cr_after'])}.",
+         f"Hộp đỏ “Ma trận tiêu chí của «{cr['goal']}» chưa nhất quán (CR = {cr['cr']:.3f} ≥ {thr:.2f}). Cặp mâu "
+         f"thuẫn nhất: {cr['hint']} — nên đặt khoảng {cr['hint_to']}. …”; tab ③ hiện hộp đỏ phía trên bảng. Sau khi "
+         f"sửa: “… CR = {cr['cr_after']:.3f} < {thr:.2f} ✓ nhất quán”, hạng 1 là {cr['top1_after']}."),
+        ("Kịch bản 2: Chelsea", 50,
+         f"Mở tab “{tabs[0]}”; ở ô “{lab['pick']}” chọn “{SCENARIOS['s2'].title}”, bấm “{lab['load']}”.",
+         f"Kịch bản 2: {s2['club']} cũng cần một tiền đạo với cùng {short(s2['budget'])} triệu euro. Nhưng hàng công "
+         f"của họ có {sq2['n']} người, tuổi trung bình chỉ {sq2['mean_age']:.1f}. Ngân sách ở đây không phải ràng buộc "
+         f"mà là một tiêu chí, nên còn {k2['n']} ứng viên.",
+         f"Số cầu thủ **{sq2['n']}**, Tuổi trung bình **{sq2['mean_age']:.1f}**, Hết hợp đồng trong ≤ 1 năm "
+         f"**{sq2['expiring']}**; ô “{lab['cap']}” không tích; **“Ứng viên ({k2['n']})”**."),
+        ("Mục tiêu khác", 40,
+         f"Mở tab “{tabs[1]}”.",
+         f"Gợi ý lần này là {' và '.join(g for g, _ in s2['suggestions'])}. Người dùng chọn thêm "
+         f"{', '.join(added2).lower()} vì muốn dành ngân sách cho vị trí khác: đó là quyết định của con người, hệ "
+         f"thống tôn trọng. Trọng số mục tiêu: {goal_weights('s2')}.",
+         f"Ô “{lab['goals']}”: {chosen_md('s2')}. Thanh trượt: {sliders_md(k2)}. {cr_md(k2)}."),
+        ("Xếp hạng kịch bản 2", 40,
+         f"Mở tab “{tabs[2]}”; bấm mở “Vì sao #1 — {t2[0]['name']}”.",
+         f"Kết quả hoàn toàn khác: {t2[0]['name']}, {t2[0]['age']:.0f} tuổi, giá {short(t2[0]['price_m'])} triệu, "
+         f"đứng đầu; điểm đến từ {shares(e2['contributions'])}. Hệ thống vẫn nhắc rủi ro: “{note2}”.",
+         f"Hạng 1 **{t2[0]['name']}** ({t2[0]['club']}), C* = {f3(t2[0]['c'])}; “{lab['rho']}” = {f2(k2['rho'])}; "
+         f"“{lab['overlap']}” = {k2['overlap']}/10; {chart_md(k2)}."),
+        ("Đặt hai kịch bản cạnh nhau", 45,
+         f"Mở tab “{tabs[3]}”; bấm “{lab['save']}”.",
+         "Hai kịch bản cùng vị trí, cùng ngân sách, nhưng mục tiêu khác nên không có cầu thủ nào chung trong top "
+         f"{top_k}. Tiêu chí và trọng số đến từ lựa chọn của người dùng, không phải do hệ thống áp đặt.",
+         f"Bảng top-{top_k}: cột “Kịch bản A” ({names1}), cột “Kịch bản B” ({names2}); bảng trọng số mục tiêu hai "
+         f"cột; dòng “Kịch bản A và Kịch bản B có {demo['common_top']}/{top_k} cầu thủ chung trong top-{top_k}.”"),
+        ("Kết thúc", 15,
+         f"Chuyển về PowerPoint, sang slide {results_slide}.",
          "Đó là toàn bộ luồng làm việc của hệ thống. Sau đây em tóm tắt kết quả hai kịch bản trên slide.",
-         "Slide 12 “Kịch bản 1 và kết quả” đang chiếu."),
+         f"Slide {results_slide} “Kịch bản 1: {s1['club']}” đang chiếu."),
     ]
 
     def mmss(sec: int) -> str:
@@ -1356,11 +1580,11 @@ def demo_script(ctx: dict, f: dict) -> str:
         "Tệp này do `scripts/build_slides.py` sinh ra; mọi giá trị mong đợi được tính bằng chính mã của bản demo. "
         "Muốn sửa thì sửa script rồi chạy lại `uv run python scripts/build_slides.py`.",
         "",
-        f"- **Người trình bày:** Thành viên 2 (TV2), bắt đầu khi tới slide 11.",
+        f"- **Người trình bày:** Thành viên 2 (TV2), bắt đầu khi tới slide {demo_slide}.",
         f"- **Thời lượng:** khoảng {mmss(total)} phút.",
         "- **Ứng dụng:** `uv run streamlit run app.py`, mở `http://localhost:8501`.",
-        "- **Trạng thái ban đầu:** tải lại trang (F5) ngay trước khi demo để app về giá trị mặc định; các bước dưới "
-        "đây giả định bắt đầu từ mặc định và làm đúng thứ tự.",
+        "- **Trạng thái ban đầu:** tải lại trang (F5) ngay trước khi demo để app về giá trị mặc định và xoá các kịch "
+        "bản đã lưu; các bước dưới đây giả định làm đúng thứ tự.",
         "",
         "## Bảng thời gian",
         "",
@@ -1386,14 +1610,14 @@ def demo_script(ctx: dict, f: dict) -> str:
     lines += [
         "## Dự phòng",
         "",
-        "- **Laptop hoặc app gặp sự cố:** ở lại slide 11 (lưới bốn ảnh chụp các tab 1, 2, 3, 5) để mô tả luồng thao "
-        "tác, rồi dùng slide 12–14 cho kết quả hai kịch bản; cần chi tiết thì mở các hình 4.2–4.7 và chương 5 trong "
-        "báo cáo. Lưu ý: ảnh chụp dùng nhu cầu mặc định "
-        f"({POSITIONS[d0.position].lower()}, ngân sách {short(d0.max_budget_m)} tr €), nên số liệu khác hai kịch bản.",
+        f"- **Laptop hoặc app gặp sự cố:** ở lại slide {demo_slide} (ảnh chụp tab ② và ③ của kịch bản 1) để mô tả "
+        f"luồng thao tác, rồi dùng slide {results_slide}–{slide_no(s17_sensitivity)} cho kết quả hai kịch bản; cần chi "
+        "tiết thì mở "
+        "các hình 4.2–4.7 và chương 5 trong báo cáo.",
         "- **App chậm hoặc treo:** tải lại trang (F5). Nếu vẫn lỗi, dừng terminal bằng Ctrl+C rồi chạy lại "
-        "`uv run streamlit run app.py`; sau khi tải lại phải nhập lại nhu cầu của kịch bản đang demo.",
-        "- **Lỡ thao tác sai:** bấm “Khôi phục mặc định” nếu lỗi ở thanh trượt AHP; lỗi ở thanh bên thì sửa lại đúng "
-        "giá trị của bước đang làm.",
+        "`uv run streamlit run app.py`, rồi nạp lại ví dụ của kịch bản đang demo bằng nút “Nạp ví dụ”.",
+        "- **Lỡ thao tác sai:** bấm “Nạp ví dụ” để đưa kịch bản đang demo về đúng giá trị; các kịch bản đã lưu ở tab ④ "
+        "vẫn giữ nguyên.",
         "",
         "## Kiểm tra trước giờ thuyết trình",
         "",

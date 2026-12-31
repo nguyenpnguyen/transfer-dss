@@ -1,6 +1,6 @@
 # Transfer DSS
 
-Rule-based decision support system for choosing transfer targets in Europe's big-5 leagues.
+Goal-driven decision support system for choosing transfer targets in Europe's big-5 leagues: the user states the club's goals, compares them pairwise (two-level AHP) and gets a TOPSIS shortlist.
 
 ## Data
 
@@ -56,8 +56,8 @@ Không cần sudo.
 | Hệ con | Module | Vai trò |
 |---|---|---|
 | Quản trị dữ liệu | `dss/data.py`, `data/processed/players_big5.csv` | Đọc và cache dữ liệu, tính các cột tiêu chí, danh mục dữ liệu |
-| Quản trị tri thức | `dss/knowledge.py` | Tiêu chí, luật lọc, ma trận AHP mặc định, luật nhận xét |
-| Quản trị mô hình | `dss/models.py`, `dss/pipeline.py` | AHP, chuẩn hoá, TOPSIS, SAW, kiểm tra trội, độ nhạy |
+| Quản trị tri thức | `dss/knowledge.py`, `dss/presets.py` | Mục tiêu và tiêu chí, ràng buộc, luật gợi ý mục tiêu, luật nhận xét, 2 kịch bản mẫu |
+| Quản trị mô hình | `dss/models.py`, `dss/hierarchy.py`, `dss/pipeline.py` | AHP hai tầng, hàm giá trị, TOPSIS, SAW, kiểm tra trội, độ nhạy |
 | Quản trị hội thoại | `app.py` | Giao diện Streamlit gồm 6 tab |
 
 Kiểm thử nằm trong `tests/`; `scripts/` chứa các script dựng dữ liệu, báo cáo và slide.
@@ -67,16 +67,18 @@ Kiểm thử nằm trong `tests/`; `scripts/` chứa các script dựng dữ li�
 ```bash
 uv run python scripts/build_report.py   # -> deliverables/BaoCao_TransferDSS.docx
 uv run python scripts/build_slides.py   # -> deliverables/Slide_TransferDSS.pptx, deliverables/KichBanDemo.md
-uv run python scripts/build_midterm.py  # -> deliverables/giua_ky/: báo cáo Word và slide giữa kỳ
 ```
 
-Các script này chỉ cần các thư viện nhóm dev mà `uv sync` đã cài; `pypandoc_binary` có sẵn pandoc nên không phải cài riêng. Hai script của bản cuối kỳ chạy lại toàn bộ kiểm thử và dừng nếu có ca lỗi; bản giữa kỳ chỉ trình bày phần đã làm (~80%) và không chạy lại kiểm thử.
+Các script này chỉ cần các thư viện nhóm dev mà `uv sync` đã cài; `pypandoc_binary` có sẵn pandoc nên không phải cài riêng. Hai script chạy lại toàn bộ kiểm thử và dừng nếu có ca lỗi. Bản giữa kỳ đã nộp được giữ nguyên trong `deliverables/giua_ky/`.
 
 ## Công cụ phụ (cần Docker)
 
 Chỉ dùng khi dựng lại sản phẩm, không cần cho demo.
 
-- `bash scripts/render_preview.sh deliverables/BaoCao_TransferDSS.docx` (hoặc file `.pptx`): chuyển sang PDF bằng LibreOffice trong Docker, in số trang và lưu ảnh từng trang vào `report/build/preview/`. Lần đầu script tự build image `transfer-dss-render`, cần mạng.
+- `bash scripts/export_pdf.sh`: xuất `deliverables/BaoCao_TransferDSS.docx` sang `deliverables/BaoCao_TransferDSS.pdf` bằng LibreOffice trong Docker, có cập nhật mục lục (số trang, liên kết) trước khi xuất. Có thể truyền đường dẫn một file `.docx` khác trong repo.
+- `bash scripts/render_preview.sh deliverables/BaoCao_TransferDSS.docx` (hoặc file `.pptx`): chuyển sang PDF để xem trước, in số trang và lưu ảnh từng trang vào `report/build/preview/`. Bản xem trước không cập nhật mục lục.
+
+Hai script dùng chung image `transfer-dss-libreoffice` dựng từ `scripts/libreoffice.Dockerfile`; lần đầu script tự build (khoảng 4 phút, cần mạng).
 - `scripts/screenshots.py`: chụp 6 ảnh `report/screens/*.png` bằng Playwright trong image `mcr.microsoft.com/playwright/python:v1.66.0-noble`, nhắm vào app đang chạy. Chạy Streamlit từ thư mục gốc repo để app đọc `.streamlit/config.toml`:
 
   ```bash
@@ -95,5 +97,6 @@ Chỉ dùng khi dựng lại sản phẩm, không cần cho demo.
 2. Mở `deliverables/BaoCao_TransferDSS.docx` bằng Word, nhấp chuột phải vào MỤC LỤC → Update Field → Update entire table.
 3. Điền họ tên, MSSV và giảng viên hướng dẫn ở trang bìa và bảng phân công công việc của báo cáo, và ở slide 1 của `deliverables/Slide_TransferDSS.pptx`.
 4. Lưu cả hai file.
+5. Xuất lại PDF từ file `.docx` đã điền tên: `bash scripts/export_pdf.sh`, hoặc trong Word chọn File → Save As → PDF.
 
-Lưu ý: chạy lại bất kỳ script build nào cũng ghi đè các chỉnh sửa tay ở trên, nên chỉ làm các bước 2–4 sau lần build cuối cùng.
+Lưu ý: chạy lại bất kỳ script build nào cũng ghi đè các chỉnh sửa tay ở trên, nên chỉ làm các bước 2–5 sau lần build cuối cùng.

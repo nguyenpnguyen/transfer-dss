@@ -18,6 +18,7 @@ def test_imputed_counts(players):
     assert players.imputed.str.contains("hợp đồng").sum() == 290
     assert players.imputed.str.contains("biến động giá").sum() == 213
     assert players.imputed.str.contains("số trận quốc tế").sum() == 332
+    assert players.imputed.str.contains("chiều cao").sum() == 36
 
 
 def test_imputed_is_always_str(players):
@@ -31,7 +32,8 @@ def test_raw_columns_unmodified(players):
 
 def test_criteria_columns_complete(players):
     for c in CRITERIA:
-        expected_nan = 121 if c.column == "market_value_in_eur" else 0
+        # Missing foot stays missing on purpose: an unknown foot must not count as a match.
+        expected_nan = {"market_value_in_eur": 121, "foot": 33}.get(c.column, 0)
         assert players[c.column].isna().sum() == expected_nan, c.code
 
 
@@ -47,3 +49,18 @@ def test_catalog_covers_criteria(players):
     cat = data_catalog(players)
     assert list(cat.columns) == ["Cột", "Ý nghĩa", "Nguồn", "Số giá trị thiếu"]
     assert {c.column for c in CRITERIA} <= set(cat["Cột"])
+
+
+def test_cards_per90_counts_red_as_two_yellows(players):
+    expected = (players.yellow_cards + 2 * players.red_cards) * 90 / players.minutes
+    assert np.allclose(players.cards_per90, expected)
+
+
+def test_apps_2y(players):
+    assert (players.apps_2y == players.apps + players.prev_apps).all()
+
+
+def test_height_filled_with_median(players):
+    assert players.height.notna().all()
+    filled = players.height_in_cm.isna()
+    assert (players.loc[filled, "height"] == players.height_in_cm.median()).all()

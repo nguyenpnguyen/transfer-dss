@@ -6,7 +6,6 @@ import subprocess
 import sys
 import time
 from collections import Counter
-from dataclasses import replace
 from pathlib import Path
 
 import docx
@@ -27,15 +26,16 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from dss.data import data_catalog, load_players  # noqa: E402
-from dss.knowledge import (CRITERIA, CRITERION_CODES, DEFAULT_PAIRWISE, FILTER_RULES, INSIGHT_RULES,  # noqa: E402
-                           POSITIONS, SAATY_SCALE, STRONG_THRESHOLD, VALUE_CHANGE_CLIP, WEAK_THRESHOLD, Request,
-                           apply_filters, suggest_relaxation)
-from dss.models import (CR_THRESHOLD, RANDOM_INDEX, ahp, gaussian_target, minmax, rank_desc,  # noqa: E402
-                        reweight, topsis)
+from dss.hierarchy import build_hierarchy  # noqa: E402
+from dss.knowledge import (CONSTRAINTS, CRITERIA, GOAL_NAME, GOALS, INSIGHT_RULES, MIN_MINUTES,  # noqa: E402
+                           OLD_SQUAD_AGE, POSITIONS, SAATY_SCALE, STRONG_THRESHOLD, SUGGESTION_RULES, THIN_SQUAD,
+                           VALUE_CHANGE_CLIP, WEAK_THRESHOLD, YOUNG_SQUAD_AGE, Request, apply_constraints,
+                           suggest_relaxation)
+from dss.models import CR_THRESHOLD, RANDOM_INDEX, ahp, gaussian_target, minmax, rank_desc, topsis  # noqa: E402
 from dss.pipeline import (AGREEMENT_TOP, MIN_CANDIDATES, SENSITIVITY_GRID, SENSITIVITY_RANK_CAP,  # noqa: E402
-                          SENSITIVITY_TOP, TOP_N, rank_candidates, sensitivity, topsis_saw_agreement)
-from report_data import (DEC, FINAL_REPORT_TEST_IGNORES, LECTURE_ALTERNATIVES, LECTURE_CRITERIA,  # noqa: E402
-                         SCENARIOS, build_context, collect_test_summary, make_figures)
+                          SENSITIVITY_TOP, TOP_N, goal_sensitivity, rank_candidates, topsis_saw_agreement)
+from report_data import (DEC, LECTURE_ALTERNATIVES, LECTURE_CRITERIA, SCENARIOS, SENSITIVITY_GOAL,  # noqa: E402
+                         build_context, collect_test_summary, make_figures, run_scenario, saaty_text)
 
 # Tương đối với ROOT vì tham số pandoc của đề bài (--resource-path=report/build:report) viết tương đối.
 TEMPLATE = Path("report/bao_cao.md.j2")
@@ -49,18 +49,16 @@ PANDOC_ARGS = [f"--reference-doc={REFERENCE.as_posix()}", "--resource-path=repor
                "-f", "markdown+tex_math_dollars+pipe_tables+raw_attribute+fenced_divs"]
 N_SCREENS = 6
 SCREEN_CROP_DIR = BUILD / "screens"
-# Ảnh chụp toàn trang cao tới 2271 px: đặt nguyên ảnh ở cỡ chữ còn đọc được thì mỗi ảnh chiếm gần trọn một trang, nên
-# chỉ giữ vùng mang thông tin, dạng (cao ảnh gốc, [(trái, trên, phải, dưới), ...]). Thanh bên, tiêu đề và thanh tab
-# giống nhau ở mọi tab nên chỉ giữ ở ảnh đầu (chú thích hình đã nêu tên tab). Các tab còn lại chỉ giữ phần minh hoạ
-# cho mục 4.5: tab AHP giữ ba hàng thanh trượt đầu và dòng λmax, CI, CR; tab Xếp hạng giữ năm dòng đầu của bảng, hai
-# chỉ số đồng thuận và expander "Vì sao #1"; tab So sánh giữ radar, bỏ bảng số liệu gốc bên dưới.
+# Ảnh chụp toàn trang cao tới 3272 px: đặt nguyên ảnh ở cỡ chữ còn đọc được thì mỗi ảnh chiếm hơn một trang, nên chỉ
+# giữ vùng mang thông tin, dạng (cao ảnh gốc, [(trái, trên, phải, dưới), ...]). Tiêu đề và thanh tab giống nhau ở mọi
+# tab nên chỉ giữ ở ảnh đầu (chú thích hình đã nêu tên tab).
 SCREEN_CROPS = {
-    "01_loc": (1335, [(0, 80, 1372, 878)]),
-    "02_ahp": (1727, [(368, 245, 1372, 645), (368, 1448, 1372, 1526)]),
-    "03_xephang": (2271, [(368, 245, 1372, 513), (368, 715, 1372, 956)]),
-    "04_sosanh": (1133, [(368, 238, 1372, 773)]),
-    "05_donhay": (1047, [(368, 238, 1372, 852)]),
-    "06_dulieu": (1192, [(368, 245, 1372, 706)]),
+    "01_baitoan": (2145, [(70, 100, 1370, 1475)]),
+    "02_muctieu": (2422, [(70, 290, 1370, 615), (70, 1010, 1370, 1375), (70, 2005, 1370, 2228)]),
+    "03_xephang": (3272, [(70, 288, 1370, 1345), (70, 2430, 1370, 3015)]),
+    "04_kichban": (1206, [(70, 290, 1370, 1010)]),
+    "05_donhay": (1150, [(70, 290, 1370, 955)]),
+    "06_trithuc": (2790, [(70, 295, 1370, 1392)]),
 }
 SCREEN_WIDTH_PX = 1440
 CROP_GAP_PX, CROP_RULE_GRAY = 14, 0.75
@@ -80,8 +78,15 @@ LECTURE_P83 = {
     "target": [3, 4, 5, 6, 7], "target_x0": 4, "target_sigma": 1.581,
 }
 LECTURE_AHP_LABELS = ["M", "S", "G", "W"]
-# Ngân sách của ví dụ gợi ý nới lỏng ở mục 3.1; cùng giá trị với ca kiểm thử giao diện tương ứng.
-RELAX_EXAMPLE_BUDGET_M = 0.1
+# Ví dụ mục 3.1 trùng ca kiểm thử giao diện "ràng buộc người dùng quá chặt" để báo cáo và demo kể cùng một chuyện.
+RELAX_EXAMPLE = Request(position="Attack", budget_m=0.1, cap_budget=True, leagues=("Serie A",))
+# Ví dụ mục 3.4: năm so sánh nhất quán với trọng số (4, 2, 2, 1) cộng một so sánh nhập ngược, M3 so với M4 là 1/5
+# thay vì 2. Cần bốn mục tiêu: với ma trận 3 × 3, sai lệch chia đều cho cả ba cặp nên không chỉ ra được cặp sai.
+INCONSISTENT_GOALS = ("M1", "M2", "M3", "M4")
+INCONSISTENT_JUDGEMENTS = {("M1", "M2"): 2, ("M1", "M3"): 2, ("M1", "M4"): 4, ("M2", "M3"): 1, ("M2", "M4"): 2,
+                           ("M3", "M4"): 1 / 5}
+INCONSISTENT_PAIR = ("M3", "M4")
+MAX_HINT_STEPS = 5
 
 
 # ---------------------------------------------------------------- định dạng số
@@ -114,31 +119,19 @@ def vi_positions(table: str) -> str:
 
 # ---------------------------------------------------------------- số liệu bổ sung (ngoài report_data)
 
-def _scenario(players: pd.DataFrame, key: str):
-    _, req = SCENARIOS[key]
-    candidates, funnel = apply_filters(players, req)
-    w = ahp(DEFAULT_PAIRWISE[req.position]).weights
-    return rank_candidates(candidates, w, req.ideal_age), funnel, w, req
-
-
-def _data_facts(players: pd.DataFrame, ranked1: pd.DataFrame) -> dict:
+def _data_facts(players: pd.DataFrame) -> dict:
     excluded = set(players["position"].unique()) - set(POSITIONS)
     assert excluded == {"Goalkeeper"}, f"Vị trí ngoài phạm vi không mong đợi: {excluded}"
     vc = players["value_change_1y_pct"]
     top = players.loc[vc.idxmax()]
     lo, hi = VALUE_CHANGE_CLIP
-    # Thang C5 nếu không chặn, đúng như hệ thống chuẩn hoá trên ứng viên kịch bản 1 (thiếu thì bằng 0).
-    vc1 = ranked1["value_change_1y_pct"].fillna(0)
     return {
-        "n_goalkeepers": int((players["position"] == "Goalkeeper").sum()),
-        "n_outfield": int(players["position"].isin(POSITIONS).sum()),
         "vc_max": float(vc.max()),
         "vc_max_from_m": float(top["market_value_1y_ago_eur"]) / 1e6,
         "vc_max_to_m": float(top["market_value_in_eur"]) / 1e6,
         "n_clipped": int(((vc < lo) | (vc > hi)).sum()),
-        "s1_vc_max": float(vc1.max()), "s1_vc_min": float(vc1.min()),
-        "s1_r_at_hi_unclipped": float((hi - vc1.min()) / (vc1.max() - vc1.min())),
         "contract_median": float(players["contract_years_left"].median()),
+        "height_median": float(players["height_in_cm"].median()),
         "n_expired": int((players["contract_years_left"] <= 0).sum()),
         "n_moved": int((players["club"].notna() & players["current_club_name"].notna()
                         & (players["club"] != players["current_club_name"])).sum()),
@@ -146,69 +139,13 @@ def _data_facts(players: pd.DataFrame, ranked1: pd.DataFrame) -> dict:
     }
 
 
-def _worked_extra(ranked1: pd.DataFrame, w: np.ndarray, req: Request, worked: dict) -> dict:
-    five = ranked1.head(5)
-    names = list(five["name"])
-    assert names == worked["names"], "Ví dụ tính tay lệch với report_data"
-    X = five[[c.column for c in CRITERIA]].to_numpy(dtype=float)
-    R = np.asarray(worked["raw_R"])
-    V = R * w
-    best, worst = V.max(axis=0), V.min(axis=0)
-    C = np.asarray(worked["raw_C"])
-    saw = np.asarray(worked["raw_saw"])
-    lo, hi = VALUE_CHANGE_CLIP
-    ages = X[:, CRITERION_CODES.index("C3")]
-    sigma = float(np.std(ages, ddof=1))
-
-    x_table = pd.DataFrame({
-        "Cầu thủ": names,
-        "C1": [short(v) for v in X[:, 0]], "C2": [short(v) for v in X[:, 1]], "C3": [short(v) for v in X[:, 2]],
-        "C4 (tr €)": [short(v / 1e6) for v in X[:, 3]], "C5 (%)": [short(v) for v in X[:, 4]],
-        "C6 (năm)": [short(v) for v in X[:, 5]], "C7": [short(v) for v in X[:, 6]],
-    })
-    # Gộp bước 4–5 và bước xếp hạng vào một bảng: chuỗi X → R → V → A*/A⁻ → S*/S⁻ → C* → hạng vẫn đủ mà bớt một bảng.
-    distances = pd.DataFrame(
-        zip(names, map(fmt, np.linalg.norm(V - best, axis=1)), map(fmt, np.linalg.norm(V - worst, axis=1)),
-            map(fmt, C), map(str, rank_desc(C))),
-        columns=["Cầu thủ", "S*", "S⁻", "C*", "Hạng"])
-    # Cột "Hạng" đứng ngay sau cột điểm của nó; tiêu đề ngắn để bảng 7 cột không phải ngắt dòng ở tiêu đề.
-    compare = pd.DataFrame(
-        zip(names, map(fmt, C), map(str, rank_desc(C)), map(fmt, saw), map(str, rank_desc(saw)),
-            map(fmt, five["topsis"]), map(str, five["rank"])),
-        columns=["Cầu thủ", "C* ví dụ", "Hạng", "d SAW ví dụ", "Hạng", "C* toàn bộ", "Hạng"])
-    clipped = [{"name": n, "raw": float(raw), "clipped": float(cl)}
-               for n, raw, cl in zip(names, five["value_change_1y_pct"], five["value_trend_pct"])
-               if pd.notna(raw) and not lo <= raw <= hi]
-    imputed = [{"name": n, "fields": f} for n, f in zip(names, five["imputed"]) if f]
-    full_R = five[[f"r_{c}" for c in CRITERION_CODES]].to_numpy(dtype=float)
-    example_rank = rank_desc(C)
-    differs = [i for i in range(len(names)) if example_rank[i] != five["rank"].iloc[i]]
-    _check_worked_prose(R, example_rank, differs, rank_desc(saw))
-    return {
-        "x_table": md_table(x_table), "distances": md_table(distances), "compare": md_table(compare),
-        "X": X.tolist(), "R": R.tolist(), "V": V.tolist(), "best": best.tolist(), "worst": worst.tolist(),
-        "s_best": np.linalg.norm(V - best, axis=1).tolist(), "s_worst": np.linalg.norm(V - worst, axis=1).tolist(),
-        "C": C.tolist(), "rank": example_rank.tolist(), "saw": saw.tolist(), "saw_rank": rank_desc(saw).tolist(),
-        "full_R": full_R.tolist(), "differs": differs,
-        "sigma_age": sigma, "z_age": ((ages - req.ideal_age) / sigma).tolist(), "ideal_age": req.ideal_age,
-        "x_min": X.min(axis=0).tolist(), "x_max": X.max(axis=0).tolist(),
-        "clipped": clipped, "imputed": imputed,
-        "s1_c1_min": float(ranked1["ga_per90"].min()), "s1_c1_max": float(ranked1["ga_per90"].max()),
-        "s1_c4_min_m": float(ranked1["market_value_in_eur"].min()) / 1e6,
-        "s1_c4_max_m": float(ranked1["market_value_in_eur"].max()) / 1e6,
-    }
-
-
-def _check_worked_prose(R: np.ndarray, example_rank: np.ndarray, differs: list[int], saw_rank: np.ndarray) -> None:
-    # Văn bản mục 3.7 diễn giải các sự kiện này bằng lời; nếu dữ liệu đổi thì build phải dừng để viết lại.
-    c1, c2, c4, c5, c6 = (CRITERION_CODES.index(c) for c in ("C1", "C2", "C4", "C5", "C6"))
-    assert R[0, c1] == 1 and R[0, c2] == 1 and R[0, c4] == 0, "Hồ sơ cầu thủ #1 trong ví dụ đã đổi"
-    assert R[3, c1] == 0 and R[3, c4] == 1 and R[3, c5] == 1, "Hồ sơ cầu thủ #4 trong ví dụ đã đổi"
-    assert example_rank[0] == 1 and example_rank[3] == len(example_rank), "Đầu/cuối bảng xếp hạng ví dụ đã đổi"
-    assert differs, "Ví dụ năm cầu thủ phải có thứ tự khác bảng xếp hạng thật (mục 3.7 nêu điều này)"
-    saw_first = int(np.argmin(saw_rank))
-    if saw_first != int(np.argmin(example_rank)):
-        assert (R[saw_first, [c4, c5, c6]] == 1).all() and R[saw_first, c2] < 1, "Hồ sơ người đứng đầu SAW đã đổi"
+def _catalog_extra(players: pd.DataFrame) -> dict:
+    catalog = data_catalog(players)
+    missing = catalog.set_index("Cột")["Số giá trị thiếu"]
+    by_code = {c.code: int(missing[c.column]) for c in CRITERIA}
+    # Mục 4.2 viết rằng sau khi làm sạch chỉ còn thiếu giá trị thị trường (C7) và chân thuận (C12).
+    assert [code for code, n in by_code.items() if n] == ["C7", "C12"], "Cột tiêu chí còn thiếu đã đổi"
+    return {"n_columns": len(catalog), "missing": by_code}
 
 
 def _normalization_check() -> dict:
@@ -262,150 +199,191 @@ def _ahp_lecture_extra(lecture: dict) -> dict:
     }
 
 
-def _ahp_defaults_extra(defaults: dict) -> dict:
-    results = {pos: ahp(DEFAULT_PAIRWISE[pos]) for pos in POSITIONS}
-    for pos, r in results.items():
-        assert round(r.cr, DEC) == defaults[pos]["cr"], f"CR mặc định của {pos} lệch với report_data"
-    table = pd.DataFrame({"Mã": list(CRITERION_CODES), "Tiêu chí": [c.name for c in CRITERIA]})
-    for pos, label in POSITIONS.items():
-        table[label] = [fmt(w) for w in results[pos].weights]
-    for name, attr in (("λmax", "lambda_max"), ("CR", "cr")):
-        table.loc[len(table)] = [name, ""] + [fmt(getattr(results[pos], attr)) for pos in POSITIONS]
-    codes = list(CRITERION_CODES)
-    return {
-        "table": md_table(table, text_cols=2),
-        "weights": {pos: r.weights.tolist() for pos, r in results.items()},
-        "max_weight": float(max(r.weights.max() for r in results.values())),
-        "max_cr": float(max(r.cr for r in results.values())),
-        "n_pairs": len(codes) * (len(codes) - 1) // 2,
-    }
-
-
 def _ri_table() -> str:
     ns = range(1, 10)
     df = pd.DataFrame([["RI"] + [short(RANDOM_INDEX[n]) for n in ns]], columns=["n"] + [str(n) for n in ns])
     return md_table(df)
 
 
-def _relax_example(players: pd.DataFrame) -> dict:
-    req = replace(Request(), max_budget_m=RELAX_EXAMPLE_BUDGET_M)
-    _, funnel = apply_filters(players, req)
-    worst = funnel.loc[funnel["Bị loại"].idxmax()]
-    s = suggest_relaxation(players, req)
-    # Mục 3.1 dùng ví dụ này để chỉ ra luật loại nhiều nhất không phải luật nên nới.
-    assert s.remaining < MIN_CANDIDATES and s.rule is not None and s.rule.label != worst["Luật"], \
-        "Ví dụ gợi ý nới lỏng ở mục 3.1 đã đổi"
-    return {"budget": RELAX_EXAMPLE_BUDGET_M, "remaining": s.remaining, "rule": s.rule.label,
-            "recovered": s.recovered, "worst": worst["Luật"], "worst_removed": int(worst["Bị loại"])}
+def _pairs(n: int) -> int:
+    return n * (n - 1) // 2
 
 
-def _default_dominance(players: pd.DataFrame) -> dict:
-    """Số ứng viên không bị trội ở tab 1 với nhu cầu mặc định, đúng trạng thái của ảnh chụp Hình 4.2."""
+def _hierarchy_extra() -> dict:
+    """Số phép so sánh của cây hai tầng so với một ma trận phẳng trên cùng các tiêu chí."""
+    out = {}
+    for key in SCENARIOS:
+        p = SCENARIOS[key]
+        h = build_hierarchy(p.request, p.goals, p.judgements, p.excluded)
+        out[key] = {"tree": _pairs(len(h.goals.codes)) + sum(_pairs(len(lv.codes)) for lv in h.locals),
+                    "flat": _pairs(len(h.criteria)), "n_criteria": len(h.criteria)}
+    return out
+
+
+def _inconsistency_example() -> dict:
+    """Theo gợi ý sửa của hệ thống từng bước cho tới khi ma trận mục tiêu nhất quán, như người dùng làm ở tab ②."""
+    names = [GOAL_NAME[g] for g in INCONSISTENT_GOALS]
+    judgements = dict(INCONSISTENT_JUDGEMENTS)
     req = Request()
-    candidates, _ = apply_filters(players, req)
-    ranked = rank_candidates(candidates, ahp(DEFAULT_PAIRWISE[req.position]).weights, req.ideal_age)
-    return {"n": len(candidates), "nd": int(ranked["non_dominated"].sum())}
+    first = build_hierarchy(req, INCONSISTENT_GOALS, judgements).goals
+    steps = []
+    level = first
+    while not level.result.consistent and len(steps) < MAX_HINT_STEPS:
+        a, b, value = level.hint()
+        old = level.matrix[level.codes.index(a), level.codes.index(b)]
+        judgements.pop((b, a), None)
+        judgements[(a, b)] = value
+        level = build_hierarchy(req, INCONSISTENT_GOALS, judgements).goals
+        steps.append({"a": GOAL_NAME[a], "b": GOAL_NAME[b], "old": saaty_text(old), "new": saaty_text(value),
+                      "cr": float(level.result.cr)})
+    # Mục 3.4 viết rằng một lần sửa đúng cặp nhập sai là đủ.
+    assert level.result.consistent and len(steps) == 1, "Ví dụ mục 3.4: phải nhất quán sau đúng một lần sửa"
+    assert (steps[0]["a"], steps[0]["b"]) == tuple(GOAL_NAME[g] for g in INCONSISTENT_PAIR), "Cặp gợi ý đã đổi"
+    return {"names": names, "cr": float(first.result.cr), "lambda_max": float(first.result.lambda_max),
+            "steps": steps, "weights": level.weights.tolist()}
 
 
-def _catalog_extra(players: pd.DataFrame) -> dict:
-    catalog = data_catalog(players)
-    missing = catalog.set_index("Cột")["Số giá trị thiếu"]
-    by_code = {c.code: int(missing[c.column]) for c in CRITERIA}
-    assert [code for code, n in by_code.items() if n] == ["C4"], "Mục 4.2 viết chỉ C4 còn thiếu sau khi làm sạch"
-    return {"n_columns": len(catalog), "missing": by_code}
+def _relax_example(players: pd.DataFrame) -> dict:
+    _, funnel = apply_constraints(players, RELAX_EXAMPLE)
+    worst = funnel.loc[funnel["Bị loại"].idxmax()]
+    s = suggest_relaxation(players, RELAX_EXAMPLE)
+    # Mục 3.1 dùng ví dụ này để chỉ ra rằng ràng buộc hệ thống (dù loại nhiều nhất) không bao giờ được gợi ý nới.
+    assert s.remaining < MIN_CANDIDATES and s.rule is not None and not s.rule.system, "Ví dụ gợi ý nới đã đổi"
+    assert worst["Loại"] == "Hệ thống", "Ví dụ mục 3.1: ràng buộc loại nhiều nhất phải là ràng buộc hệ thống"
+    return {"budget": RELAX_EXAMPLE.budget_m, "leagues": list(RELAX_EXAMPLE.leagues), "remaining": s.remaining,
+            "rule": s.rule.label, "recovered": s.recovered, "worst": worst["Ràng buộc"],
+            "worst_removed": int(worst["Bị loại"])}
 
 
-R_COLS = [f"r_{c}" for c in CRITERION_CODES]
+def _worked_extra(players: pd.DataFrame, worked: dict) -> dict:
+    run = run_scenario(players, worked["scenario"])
+    five = run.ranked.head(5)
+    names = worked["names"]
+    codes = worked["codes"]
+    X = np.asarray(worked["raw_X"])
+    C = np.asarray(worked["raw_C"])
+    j = {c: codes.index(c) for c in codes}
+    assert codes == ["C1", "C3", "C4", "C7", "C8", "C9", "C10"], "Mục 3.7 mô tả đúng bảy tiêu chí của kịch bản 2"
 
-
-def _top10_table(ranked: pd.DataFrame) -> str:
-    top = ranked.head(10)
-    df = pd.DataFrame({
-        "Hạng": top["rank"].astype(str), "Cầu thủ": top["name"], "CLB": top["current_club_name"],
-        "Giá (tr €)": [short(v / 1e6) for v in top["market_value_in_eur"]],
-        "C*": [fmt(c) for c in top["topsis"]], "Hạng SAW": top["saw_rank"].astype(str),
+    x_table = pd.DataFrame({
+        "Cầu thủ": names,
+        "C1": [short(v) for v in X[:, j["C1"]]], "C3": [short(v) for v in X[:, j["C3"]]],
+        "C4 (phút)": [f"{v:.0f}" for v in X[:, j["C4"]]],
+        "Giá (tr €)": [short(v) for v in worked["prices_m"]], "C7 = giá/NS": [short(v) for v in X[:, j["C7"]]],
+        "C8 (năm)": [short(v) for v in X[:, j["C8"]]],
+        "C9": [f"{v:.0f}" for v in X[:, j["C9"]]], "C10": [f"{v:.0f}" for v in X[:, j["C10"]]],
     })
-    return md_table(df, align=["right", "left", "left"] + ["right"] * 3)
-
-
-def _scenario_facts(ranked: pd.DataFrame, funnel: pd.DataFrame, w: np.ndarray, req: Request) -> dict:
-    top10 = ranked.head(10)
-    by_saw = ranked.sort_values(["saw_rank", "name"], kind="stable")
-    saw_top = by_saw.iloc[0]
-    # Thiếu hụt có trọng số (1 − r)·w: SAW bù trừ tuyến tính phần này, còn TOPSIS bình phương nó trong S*.
-    deficiency = (1 - saw_top[R_COLS].to_numpy(dtype=float)) * w
-    gap = (top10["saw_rank"] - top10["rank"]).abs()
-    far = top10.loc[gap.idxmax()]
-    rho, overlap = topsis_saw_agreement(ranked)
-    saw_top10 = set(by_saw.index[:AGREEMENT_TOP])
-    heaviest = int(np.argmax(w))
-
-    j4 = CRITERION_CODES.index("C4")
-    sens = sensitivity(ranked, w, "C4")
-    beyond = [g for g in sens.table.index if g > sens.stable[1] + 1e-9]
-    after = None
-    if beyond:
-        g = float(min(beyond))
-        scores = topsis(ranked[R_COLS].to_numpy(dtype=float), reweight(w, j4, g))
-        leader = ranked.iloc[int(np.argmax(scores))]
-        after = {"weight": g, "top1_rank": int(sens.table.loc[g].iloc[0]), "leader": leader["name"],
-                 "leader_price_m": float(leader["market_value_in_eur"]) / 1e6}
-
-    removed = dict(zip(funnel["Luật"], funnel["Bị loại"].astype(int)))
+    example_rank = [int(r) for r in pd.Series(-C).rank(method="first").astype(int)]
+    first = int(np.argmin(example_rank))
+    c8 = X[:, j["C8"]]
+    full_c8 = five["r_C8"].to_numpy(dtype=float)
+    # Mục 3.7 giải thích độ lệch thứ hạng bằng C8: trong năm người chỉ có hai mức hợp đồng và người dẫn đầu ví dụ là
+    # người duy nhất ở mức thấp, nên min–max cho riêng người đó r = 1.
+    assert set(c8) == {1.0, 2.0} and c8[first] == 1.0 and (c8 == 1.0).sum() == 1, "Hồ sơ C8 của ví dụ đã đổi"
+    assert max(X[:, j["C7"]]) <= 1, "Mục 3.7 viết rằng không ai trong năm người vượt ngân sách"
+    assert not worked["same_order"], "Mục 3.7 viết rằng thứ tự ví dụ khác bảng xếp hạng thật"
+    pool = run.ranked["contract_years"]
     return {
-        "top10_table": _top10_table(ranked),
-        "top": [{"name": r["name"], "club": r["current_club_name"], "age": float(r["age"]),
-                 "price_m": float(r["market_value_in_eur"]) / 1e6, "c": float(r["topsis"]),
-                 "saw_rank": int(r["saw_rank"]), "r": [float(r[c]) for c in R_COLS]}
-                for _, r in ranked.head(3).iterrows()],
-        "c_first": float(top10["topsis"].iloc[0]), "c_tenth": float(top10["topsis"].iloc[-1]),
-        "c_min": float(ranked["topsis"].min()),
-        "n_nd_top10": int(top10["non_dominated"].sum()), "n_nd": int(ranked["non_dominated"].sum()),
-        "share_median_top10": float(top10["minutes_share"].median()),
-        "saw_top": {"name": saw_top["name"], "rank": int(saw_top["rank"]), "r": [float(saw_top[c]) for c in R_COLS],
-                    "price_m": float(saw_top["market_value_in_eur"]) / 1e6,
-                    "worst_code": CRITERION_CODES[int(np.argmax(deficiency))]},
-        "far": {"name": far["name"], "rank": int(far["rank"]), "saw_rank": int(far["saw_rank"]),
-                "r": [float(far[c]) for c in R_COLS]},
-        "rho": rho, "overlap": overlap,
-        "both_top10": [n for pid, n in zip(top10.index, top10["name"]) if pid in saw_top10],
-        "heaviest": CRITERION_CODES[heaviest],
-        "heaviest_r_min_top10": float(top10[R_COLS[heaviest]].min()),
-        "price_max_top10": float(top10["market_value_in_eur"].max()) / 1e6,
-        "weights": w.tolist(), "request": req, "removed": removed,
-        "c4_current": float(w[j4]), "c4_after": after,
+        "x_table": md_table(x_table), "first": first, "rank": example_rank,
+        "c8_full": full_c8.tolist(), "c8_min": float(pool.min()), "c8_max": float(pool.max()),
+        "budget_cap": run.request.cap_budget,
+        "j": j,
     }
 
 
-def _stability(runs: dict) -> dict:
-    stable = {key: {c: sensitivity(ranked, w, c).stable for c in CRITERION_CODES} for key, (ranked, w) in runs.items()}
+def _top_rows(ranked: pd.DataFrame, codes: list[str]) -> list[dict]:
+    return [{"name": r["name"], "club": r["current_club_name"], "age": float(r["age"]),
+             "price_m": float(r["market_value_in_eur"]) / 1e6, "c": float(r["topsis"]), "rank": int(r["rank"]),
+             "saw_rank": int(r["saw_rank"]), "r": {c: float(r[f"r_{c}"]) for c in codes},
+             "top_goal": r["top_goal"]}
+            for _, r in ranked.head(3).iterrows()]
+
+
+def _sens_after(run, goal: str, stable: tuple[float, float]) -> dict | None:
+    """Người dẫn đầu ở điểm lưới đầu tiên vượt cận trên của khoảng ổn định (nếu có)."""
+    beyond = [g for g in SENSITIVITY_GRID if g > stable[1] + 1e-9]
+    if not beyond:
+        return None
+    g = float(min(beyond))
+    R = run.ranked[[f"r_{c.code}" for c in run.hierarchy.criteria]].to_numpy(dtype=float)
+    scores = topsis(R, run.hierarchy.with_goal_weight(goal, g))
+    leader = run.ranked.iloc[int(np.argmax(scores))]
+    return {"weight": g, "leader": leader["name"], "leader_age": float(leader["age"]),
+            "leader_price_m": float(leader["market_value_in_eur"]) / 1e6,
+            "top1_rank": int(rank_desc(scores)[0])}
+
+
+def _scenario_facts(players: pd.DataFrame, key: str, ctx: dict) -> dict:
+    run = run_scenario(players, key)
+    ranked, h = run.ranked, run.hierarchy
+    codes = [c.code for c in h.criteria]
+    top10 = ranked.head(10)
+    gap = (top10["saw_rank"] - top10["rank"]).abs()
+    far = top10.loc[gap.idxmax()]
+    rho, overlap = topsis_saw_agreement(ranked)
+    assert round(rho, DEC) == ctx[key]["spearman"] and overlap == ctx[key]["overlap"], f"{key} lệch với report_data"
+    saw_top10 = set(ranked.sort_values(["saw_rank", "name"]).index[:AGREEMENT_TOP])
+    stable = {g: goal_sensitivity(ranked, h, g).stable for g in h.goals.codes} if len(h.goals.codes) > 1 else {}
+    goal = SENSITIVITY_GOAL[key]
+    squad = run.situation.squad
+    regulars = squad[squad["minutes"] >= MIN_MINUTES]
+    top1 = ranked.iloc[0]
+    return {
+        "vs": {"ga": float(top1["ga_per90"]), "best_ga": float(regulars["ga_per90"].max()),
+               "age_gap": float(squad["age"].mean() - top1["age"])},
+        "top": _top_rows(ranked, codes),
+        "c_first": float(top10["topsis"].iloc[0]), "c_tenth": float(top10["topsis"].iloc[-1]),
+        "c_min": float(ranked["topsis"].min()),
+        "n_nd_top10": int(top10["non_dominated"].sum()),
+        "top_goal_counts": Counter(top10["top_goal"]).most_common(),
+        "far": {"name": far["name"], "rank": int(far["rank"]), "saw_rank": int(far["saw_rank"])},
+        "both_top10": [n for pid, n in zip(top10.index, top10["name"]) if pid in saw_top10],
+        "saw_first": ranked.sort_values(["saw_rank", "name"]).iloc[0]["name"],
+        "stable": stable, "after": _sens_after(run, goal, stable[goal]),
+        "goal_weights": {GOAL_NAME[g]: float(w) for g, w in h.goal_weights.items()},
+        "removed": dict(zip(run.funnel["Ràng buộc"], run.funnel["Bị loại"].astype(int))),
+    }
+
+
+def _stability_table(facts: dict) -> str:
     rows = []
-    for j, c in enumerate(CRITERIA):
-        row = [c.code]
-        for key, (_, w) in runs.items():
-            a, b = stable[key][c.code]
-            row += [fmt(w[j]), f"[{fmt(a, 2)}; {fmt(b, 2)}]"]
-        rows.append(row)
-    columns = ["Tiêu chí", "w (KB1)", "Khoảng ổn định (KB1)", "w (KB2)", "Khoảng ổn định (KB2)"]
-    return {"table": md_table(pd.DataFrame(rows, columns=columns)), "ranges": stable}
+    for key in SCENARIOS:
+        for g, (a, b) in facts[key]["stable"].items():
+            w = facts[key]["goal_weights"][GOAL_NAME[g]]
+            rows.append([f"Kịch bản {key[-1]}", GOAL_NAME[g], fmt(w, 3), f"[{fmt(a, 2)}; {fmt(b, 2)}]",
+                         fmt(b - a, 2)])
+    return md_table(pd.DataFrame(rows, columns=["Kịch bản", "Mục tiêu", "W hiện tại", "Khoảng ổn định của top-1",
+                                                "Độ rộng"]), text_cols=2)
 
 
-def _recompute_ms(players: pd.DataFrame, repeats: int = 5) -> float:
-    """Thời gian tính lại một lượt như khi người dùng đổi đầu vào (lọc, AHP, xếp hạng, độ nhạy một tiêu chí)."""
-    _, req = SCENARIOS["s1"]
-    runs = []
-    for _ in range(repeats):
-        start = time.perf_counter()
-        candidates, _ = apply_filters(players, req)
-        w = ahp(DEFAULT_PAIRWISE[req.position]).weights
-        sensitivity(rank_candidates(candidates, w, req.ideal_age), w, "C4")
-        runs.append(time.perf_counter() - start)
-    return 1000 * float(np.median(runs))
+def _check_prose(ctx: dict, f1: dict, f2: dict) -> None:
+    # Chương 5 diễn giải các sự kiện này bằng lời; nếu dữ liệu đổi thì build phải dừng để viết lại.
+    s1, s2 = ctx["s1"], ctx["s2"]
+    assert {g for g, _ in s1["suggestions"]} == {"Hiệu quả ngay", "Đầu tư dài hạn"}, "Gợi ý mục tiêu KB1 đã đổi"
+    assert {g for g, _ in s2["suggestions"]} == {"Hiệu quả ngay", "Kinh nghiệm"}, "Gợi ý mục tiêu KB2 đã đổi"
+    assert "Tiết kiệm chi phí" in s2["goals"], "KB2: mục tiêu ngoài gợi ý phải có mặt (mục 5.2)"
+    assert f1["top_goal_counts"] == [("Đầu tư dài hạn", 10)], "KB1: cả top-10 phải nhận điểm nhiều nhất từ M2"
+    assert dict(f2["top_goal_counts"]).keys() == {"Kinh nghiệm", "Tiết kiệm chi phí"}, "KB2: nguồn điểm top-10 đã đổi"
+    assert s1["median_age_top10"] < 25 < 30 < s2["median_age_top10"], "Mục 5.3 so sánh tuổi trung vị hai top-10"
+    assert ctx["cmp"]["common_top10"] == 0, "Mục 5.3 viết hai top-10 không có ai chung"
+    assert s1["explanations"][0]["weaknesses"] and not s2["explanations"][0]["weaknesses"], \
+        "Mục 5.1/5.2: #1 KB1 có điểm yếu, #1 KB2 không có"
+    assert "Ít được ra sân ở CLB" in s1["explanations"][0]["notes"], "KB1: #1 phải có nhận xét ít được ra sân"
+    assert f1["after"] is not None and f1["after"]["top1_rank"] > 1, "KB1: phải có điểm M1 làm đổi top-1"
+    a, b = f1["stable"]["M1"]
+    assert a < s1["sensitivity"]["current"] < b, "KB1: trọng số M1 hiện tại nằm trong khoảng ổn định"
+    widths = {g: hi - lo for g, (lo, hi) in f2["stable"].items()}
+    assert min(widths, key=widths.get) == "M1", "KB2: khoảng ổn định theo M1 phải hẹp nhất"
+    assert f2["stable"]["M4"][1] == float(np.max(SENSITIVITY_GRID)), "KB2: top-1 giữ hạng tới W(M4) = 1"
+    assert f1["vs"]["ga"] > f1["vs"]["best_ga"] and f1["vs"]["age_gap"] > 0, "KB1: #1 phải hơn đội ở C1 và trẻ hơn"
+    w = f1["after"]["weight"]
+    # Mục 5.4 diễn giải điểm đổi top-1 là "Hiệu quả ngay quan trọng gần gấp đôi Đầu tư dài hạn" (hai mục tiêu).
+    assert 1.7 < w / (1 - w) < 2.0 and f1["after"]["leader_age"] > 25, "KB1: điểm đổi top-1 hoặc người thay đã đổi"
+    assert "Rủi ro giảm phong độ, giá trị bán lại thấp" in s2["explanations"][0]["notes"], "KB2: nhận xét #1 đã đổi"
 
 
 def _test_groups(tests: dict) -> dict:
-    listed = subprocess.run([sys.executable, "-m", "pytest", "--collect-only", "-q",
-                             *[f"--ignore={p}" for p in FINAL_REPORT_TEST_IGNORES]], cwd=ROOT,
+    listed = subprocess.run([sys.executable, "-m", "pytest", "--collect-only", "-q"], cwd=ROOT,
                             capture_output=True, text=True, check=True).stdout
     counts = Counter(Path(line.split("::")[0]).stem.removeprefix("test_")
                      for line in listed.splitlines() if "::" in line)
@@ -417,97 +395,52 @@ def _test_groups(tests: dict) -> dict:
     report_passed = int(m.group(1)) if m else 0
     total = sum(counts.values())
     passed = tests["passed"] + report_passed
-    # Mục 5.5 viết rằng mọi ca kiểm thử đều đạt; build phải dừng nếu điều đó sai.
+    # Mục 5.6 viết rằng mọi ca kiểm thử đều đạt; build phải dừng nếu điều đó sai.
     assert tests["failed"] == 0 and passed == total, f"Kiểm thử chưa đạt hết: {passed}/{total}"
     return {"counts": dict(counts), "total": total, "passed": passed, "report_passed": report_passed}
 
 
-def _check_ch5_prose(s1: dict, s2: dict, stable: dict, explanations: dict) -> None:
-    # Chương 5 diễn giải các sự kiện này bằng lời; nếu dữ liệu đổi thì build phải dừng để viết lại.
-    c1_name = CRITERIA[0].name
-    e1, e2 = explanations["s1"], explanations["s2"]
-    assert e1[0]["strengths"] == [c1_name], "KB1: #1 phải chỉ mạnh ở C1"
-    assert len(e1[2]["strengths"]) == max(len(e["strengths"]) for e in e1), "KB1: #3 phải nhiều điểm mạnh nhất"
-    assert "Ít được ra sân ở CLB" in e1[2]["notes"], "KB1: #3 phải có nhận xét ít được ra sân"
-    assert c1_name in e2[0]["weaknesses"], "KB2: #1 phải yếu ở C1"
-    assert "Mới bứt phá mùa này, phong độ cần kiểm chứng thêm" in e2[0]["notes"], "KB2: nhận xét của #1 đã đổi"
-    assert s1["n_nd_top10"] == s2["n_nd_top10"] == 10, "Mục 5.1 và 5.6 viết cả top-10 hai kịch bản không bị trội"
-    assert s1["saw_top"]["rank"] != 1 and s1["saw_top"]["worst_code"] == "C1", "Người đứng đầu SAW ở KB1 đã đổi"
-    assert s1["far"]["r"][0] >= STRONG_THRESHOLD, "KB1: người lệch xa nhất phải mạnh ở C1"
-    assert s2["saw_top"]["rank"] == 1, "KB2: TOPSIS và SAW phải cùng người đứng đầu"
-    assert s1["heaviest"] == "C1" and s2["heaviest"] == "C2", "Tiêu chí nặng nhất theo vị trí đã đổi"
-    assert s2["heaviest_r_min_top10"] >= STRONG_THRESHOLD > s1["heaviest_r_min_top10"], \
-        "KB2 top-10 phải cùng mạnh ở tiêu chí nặng nhất, KB1 thì không"
-    assert s2["removed"]["Ngân sách"] < s2["removed"]["Độ tuổi"], "KB2: tuổi phải chặt hơn ngân sách"
-    assert s1["c4_after"] is not None and s1["c4_after"]["top1_rank"] > 1, "KB1: phải có điểm C4 làm đổi top-1"
-    # Mục 5.3 viết top-1 đổi giữa cận trên ổn định b và điểm lưới kế tiếp, tức tăng thêm hơn (b − w) so với hiện tại.
-    assert s1["c4_current"] < stable["s1"]["C4"][1] < s1["c4_after"]["weight"], \
-        "KB1: trọng số C4 hiện tại, cận trên ổn định và điểm đổi top-1 phải tăng dần"
-    w1 = dict(zip(CRITERION_CODES, s1["weights"]))
-    for code in ("C1", "C2"):
-        a, b = stable["s1"][code]
-        # Lưới độ nhạy chứa trọng số hiện tại làm tròn 10 chữ số, nên cận dưới có thể nhỉnh hơn w một chút.
-        assert 0 < a <= w1[code] + 1e-9 and w1[code] < a + 0.05, f"KB1: trọng số {code} phải sát cận dưới khoảng ổn định"
-    assert stable["s1"]["C4"][0] == 0.0, "KB1: top-1 phải giữ hạng với mọi trọng số C4 thấp hơn hiện tại"
-    grid_max = float(np.max(SENSITIVITY_GRID))
-    for code in ("C5", "C6"):
-        assert stable["s2"][code] == (0.0, grid_max), f"KB2: {code} phải ổn định trên cả lưới"
-    for code in ("C2", "C3"):
-        a, b = stable["s2"][code]
-        assert b - a >= grid_max / 2, f"KB2: khoảng ổn định của {code} phải rộng"
-    w2 = s2["weights"]
-    assert int(np.argmin(w2)) == CRITERION_CODES.index("C1"), "KB2: C1 phải có trọng số nhỏ nhất (hậu vệ)"
-
-
-def _chapter5_extra(players: pd.DataFrame, ctx: dict) -> dict:
-    facts, runs = {}, {}
-    for key in SCENARIOS:
-        ranked, funnel, w, req = _scenario(players, key)
-        facts[key] = _scenario_facts(ranked, funnel, w, req)
-        runs[key] = (ranked, w)
-        # Số liệu kịch bản trong report_data (ctx.sX) và ở đây phải là cùng một lần chạy.
-        assert facts[key]["top"][0]["name"] == ctx[key]["sensitivity_c4"]["top1"], f"{key} lệch với report_data"
-        assert round(facts[key]["rho"], DEC) == ctx[key]["spearman"] and facts[key]["overlap"] == ctx[key]["overlap"]
-    stability = _stability(runs)
-    for key in SCENARIOS:
-        # Mục 5.3 lấy khoảng ổn định của C4 từ report_data còn điểm đổi top-1 từ đây; hai nguồn phải cùng một lưới.
-        sens = ctx[key]["sensitivity_c4"]
-        assert np.allclose((sens["a"], sens["b"]), stability["ranges"][key]["C4"]), f"{key}: khoảng ổn định C4 lệch"
-    _check_ch5_prose(facts["s1"], facts["s2"], stability["ranges"],
-                     {key: ctx[key]["explanations"] for key in SCENARIOS})
-    return {**facts, "stability": stability["table"], "stable": stability["ranges"]}
+def _recompute_ms(players: pd.DataFrame, repeats: int = 5) -> float:
+    """Thời gian tính lại một lượt như khi người dùng đổi đầu vào (ràng buộc, AHP hai tầng, xếp hạng, độ nhạy)."""
+    p = SCENARIOS["s1"]
+    runs = []
+    for _ in range(repeats):
+        start = time.perf_counter()
+        candidates, _ = apply_constraints(players, p.request)
+        h = build_hierarchy(p.request, p.goals, p.judgements, p.excluded)
+        goal_sensitivity(rank_candidates(candidates, h, p.request), h, SENSITIVITY_GOAL["s1"])
+        runs.append(time.perf_counter() - start)
+    return 1000 * float(np.median(runs))
 
 
 def build_extra(players: pd.DataFrame, ctx: dict) -> dict:
-    ranked1, funnel1, w1, req1 = _scenario(players, "s1")
+    facts = {key: _scenario_facts(players, key, ctx) for key in SCENARIOS}
+    _check_prose(ctx, facts["s1"], facts["s2"])
     grid = np.asarray(SENSITIVITY_GRID)
     return {
+        "data": _data_facts(players),
         "catalog": _catalog_extra(players),
-        "kb": {"strong": STRONG_THRESHOLD, "weak": WEAK_THRESHOLD, "n_filter": len(FILTER_RULES),
-               "n_insight": len(INSIGHT_RULES), "n_saaty": len(SAATY_SCALE), "n_criteria": len(CRITERIA),
-               "attack": DEFAULT_PAIRWISE["Attack"].tolist(),
-               "fixed_rules": [r.label for r in FILTER_RULES if r.relax is None]},
-        "relax": _relax_example(players),
-        "default_dominance": _default_dominance(players),
-        "ch5": _chapter5_extra(players, ctx),
-        "tests": _test_groups(ctx["tests"]),
-        "recompute_ms": _recompute_ms(players),
-        "data": _data_facts(players, ranked1),
-        "worked": _worked_extra(ranked1, w1, req1, ctx["worked"]),
         "norm": _normalization_check(),
         "ahp_lecture": _ahp_lecture_extra(ctx["ahp_lecture"]),
-        "ahp_defaults": _ahp_defaults_extra(ctx["ahp_defaults"]),
         "ri_table": _ri_table(),
-        "defaults": Request(),
-        "requests": {key: req for key, (_, req) in SCENARIOS.items()},
-        "s1_funnel": [{"rule": r["Luật"], "left": int(r["Còn lại"]), "removed": int(r["Bị loại"])}
-                      for r in funnel1.to_dict("records")],
-        "s1_nondominated": int(ranked1["non_dominated"].sum()),
+        "tree": _hierarchy_extra(),
+        "incons": _inconsistency_example(),
+        "relax": _relax_example(players),
+        "worked": _worked_extra(players, ctx["worked"]),
+        "ch5": {**facts, "stability": _stability_table(facts)},
+        "tests": _test_groups(ctx["tests"]),
+        "recompute_ms": _recompute_ms(players),
+        "kb": {"strong": STRONG_THRESHOLD, "weak": WEAK_THRESHOLD, "n_saaty": len(SAATY_SCALE),
+               "thin": THIN_SQUAD, "old": OLD_SQUAD_AGE, "young": YOUNG_SQUAD_AGE,
+               "n_system": sum(c.system for c in CONSTRAINTS), "n_user": sum(not c.system for c in CONSTRAINTS),
+               "n_goals": len(GOALS), "n_criteria": len(CRITERIA), "n_insight": len(INSIGHT_RULES),
+               "n_suggest": len(SUGGESTION_RULES)},
+        "requests": {key: p.request for key, p in SCENARIOS.items()},
         "pipeline": {
             "min_candidates": MIN_CANDIDATES, "sensitivity_top": SENSITIVITY_TOP, "agreement_top": AGREEMENT_TOP,
-            "top_n": TOP_N, "grid_min": float(grid.min()), "grid_max": float(grid.max()), "rank_cap": SENSITIVITY_RANK_CAP,
-            "grid_step": float(np.round(grid[1] - grid[0], 10)),
-            "cr_threshold": CR_THRESHOLD, "clip": VALUE_CHANGE_CLIP,
+            "top_n": TOP_N, "grid_min": float(grid.min()), "grid_max": float(grid.max()),
+            "rank_cap": SENSITIVITY_RANK_CAP, "grid_step": float(np.round(grid[1] - grid[0], 10)),
+            "cr_threshold": CR_THRESHOLD, "clip": VALUE_CHANGE_CLIP, "min_minutes": MIN_MINUTES,
         },
     }
 

@@ -64,7 +64,14 @@ def gaussian_target(x: np.ndarray, x0: float) -> np.ndarray:
     return np.exp(-((x - x0) ** 2) / (2 * sigma**2))
 
 
-def normalize(X: np.ndarray, kinds: Sequence[str], ideal: float) -> np.ndarray:
+def budget_value(ratio: np.ndarray) -> np.ndarray:
+    # Absolute, not min–max: the score must mean the same thing to the user whoever else is on the list.
+    # Linear down to 0.5 at the budget, then falls to 0 at 50% over it (continuous at ratio 1).
+    r = np.asarray(ratio, dtype=float)
+    return np.where(r <= 1, 1 - r / 2, np.clip(0.5 - (r - 1), 0, None))
+
+
+def normalize(X: np.ndarray, kinds: Sequence[str], targets: Sequence[float | None]) -> np.ndarray:
     X = np.asarray(X, dtype=float)
     columns = []
     for j, kind in enumerate(kinds):
@@ -73,10 +80,30 @@ def normalize(X: np.ndarray, kinds: Sequence[str], ideal: float) -> np.ndarray:
         elif kind == "cost":
             columns.append(minmax(X[:, j], False))
         elif kind == "target":
-            columns.append(gaussian_target(X[:, j], ideal))
+            columns.append(gaussian_target(X[:, j], targets[j]))
+        elif kind == "budget":
+            columns.append(budget_value(X[:, j]))
+        elif kind == "match":
+            columns.append(np.clip(X[:, j], 0, 1))
         else:
             raise ValueError(f"Loại tiêu chí không hợp lệ: {kind!r}")
     return np.column_stack(columns)
+
+
+def global_weights(goal_weights: np.ndarray, local_weights: Sequence[np.ndarray]) -> np.ndarray:
+    return np.concatenate([g * np.asarray(w, dtype=float) for g, w in zip(goal_weights, local_weights)])
+
+
+def inconsistent_pair(matrix: np.ndarray) -> tuple[int, int, float] | None:
+    # The judgement furthest from what the derived weights imply (largest |ln(a_ij·w_j/w_i)|) is the one whose
+    # change lowers CR the most; w_i/w_j is the value that would agree with the rest of the matrix.
+    a = np.asarray(matrix, dtype=float)
+    if len(a) < 3:
+        return None
+    w = ahp(a).weights
+    error = np.abs(np.log(a * w[None, :] / w[:, None]))
+    i, j = np.unravel_index(int(np.argmax(np.triu(error, 1))), a.shape)
+    return int(i), int(j), float(w[i] / w[j])
 
 
 def topsis(R: np.ndarray, w: np.ndarray) -> np.ndarray:
@@ -123,10 +150,6 @@ def reweight(w: np.ndarray, j: int, value: float) -> np.ndarray:
         out[others] = w[others] * (1 - value) / (1 - w[j])
     out[j] = value
     return out
-
-
-def sensitivity_ranks(R: np.ndarray, w: np.ndarray, j: int, grid: np.ndarray) -> np.ndarray:
-    return np.vstack([rank_desc(topsis(R, reweight(w, j, g))) for g in grid])
 
 
 def stable_range(grid: np.ndarray, ranks: np.ndarray, who: int, current: float) -> tuple[float, float]:

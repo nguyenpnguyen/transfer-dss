@@ -3,14 +3,16 @@ from pathlib import Path
 
 from playwright.sync_api import sync_playwright
 
+# Thứ tự chụp: tab ④ cần hai kịch bản đã lưu, việc nạp kịch bản 2 đổi trạng thái của mọi tab, nên chụp nó sau cùng.
 TABS = [
-    ("1 · Lọc ứng viên", "01_loc.png"),
-    ("2 · Trọng số AHP", "02_ahp.png"),
-    ("3 · Xếp hạng", "03_xephang.png"),
-    ("4 · So sánh", "04_sosanh.png"),
-    ("5 · Độ nhạy", "05_donhay.png"),
-    ("6 · Dữ liệu", "06_dulieu.png"),
+    ("① Bài toán CLB", "01_baitoan.png"),
+    ("② Mục tiêu & trọng số", "02_muctieu.png"),
+    ("③ Xếp hạng", "03_xephang.png"),
+    ("⑤ Độ nhạy", "05_donhay.png"),
+    ("⑥ Dữ liệu & tri thức", "06_trithuc.png"),
+    ("④ Kịch bản", "04_kichban.png"),
 ]
+SECOND_PRESET = "Kịch bản 2 — Chelsea FC"
 
 
 def wait_idle(page):
@@ -32,16 +34,34 @@ def fit_viewport_to_content(page):
     wait_idle(page)
 
 
+def save_two_scenarios(page):
+    page.get_by_role("tab", name="④ Kịch bản").click()
+    wait_idle(page)
+    page.get_by_role("button", name="Lưu kịch bản hiện tại").click()
+    wait_idle(page)
+    page.get_by_role("tab", name="① Bài toán CLB").click()
+    page.get_by_role("combobox", name="Nạp ví dụ có sẵn").click()
+    page.get_by_role("option", name=SECOND_PRESET).click()
+    wait_idle(page)
+    page.get_by_role("button", name="Nạp ví dụ").click()
+    wait_idle(page)
+    page.get_by_role("tab", name="④ Kịch bản").click()
+    page.get_by_role("button", name="Lưu kịch bản hiện tại").click()
+    wait_idle(page)
+
+
 def main(url, out_dir):
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     with sync_playwright() as p:
         browser = p.chromium.launch()
         page = browser.new_page(viewport={"width": 1440, "height": 900})
-        page.goto(url)
+        page.goto(url.rstrip("/") + "/?preset=s1")
         page.get_by_text("Hệ trợ giúp quyết định").first.wait_for(timeout=60000)
         wait_idle(page)
         for name, filename in TABS:
+            if filename == "04_kichban.png":
+                save_two_scenarios(page)
             page.get_by_role("tab", name=name).click()
             wait_idle(page)
             if filename == "03_xephang.png":

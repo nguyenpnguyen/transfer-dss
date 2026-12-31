@@ -16,22 +16,14 @@ case "$INPUT" in
 esac
 cd "$ROOT"
 
-IMAGE=transfer-dss-render
+IMAGE=transfer-dss-libreoffice
 OUT=report/build/preview
 NAME="$(basename "${INPUT%.*}")"
 mkdir -p "$OUT"
 
 if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
     echo "Chưa có image $IMAGE, đang build (cần mạng cho apt)..." >&2
-    # libreoffice-math không đi kèm writer/impress khi dùng --no-install-recommends; thiếu nó thì mọi công thức
-    # OMML (m:oMath) bị bỏ trống khi chuyển sang PDF.
-    docker build -t "$IMAGE" - <<'DOCKERFILE'
-FROM debian:bookworm-slim
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends libreoffice-writer libreoffice-impress libreoffice-math \
-       fonts-liberation fonts-dejavu-core \
-    && rm -rf /var/lib/apt/lists/*
-DOCKERFILE
+    docker build -t "$IMAGE" - < scripts/libreoffice.Dockerfile
 fi
 
 # --user giữ quyền sở hữu file đầu ra cho người dùng hiện tại. UID này không có trong /etc/passwd của
